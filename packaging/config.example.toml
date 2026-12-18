@@ -1,0 +1,47 @@
+# /etc/autopkg/config.toml
+# Every key is optional; what you see here are the defaults (except where noted).
+# Arrays REPLACE the default list, they do not extend it.
+# Apply changes with:  systemctl reload autopkg   (or: autopkg check-config)
+
+[general]
+backend = "auto"            # auto | apt | dnf
+
+[update]
+interval = "24h"            # how often to run a full update cycle (e.g. "6h", "24h", "7d")
+run_at = ""                 # optional "HH:MM" anchor, only with interval >= 24h. Wall-clock, local time.
+retry_interval = "1h"       # after a failed cycle, try again after this long
+hold = []                   # packages that must never be auto-upgraded
+                            #   apt: apt-mark hold / unhold (managed by autopkg)
+                            #   dnf: --exclude=
+autoremove = false          # run autoremove after the upgrade
+
+[tasks]
+max_attempts = 3            # a queued install/remove that keeps failing is parked as FAILED
+
+[services]
+restart = true              # restart services that still run outdated libraries after an update
+# Globs matched against the unit name; ".service" is optional.
+# These units are never restarted automatically:
+blacklist = [
+  "dbus.service", "dbus-broker.service", "systemd-*", "user@*", "getty@*",
+  "display-manager.service", "gdm.service", "sddm.service", "lightdm.service",
+  # "docker.service", "postgresql*", "mariadb.service",
+]
+
+[kernel]
+# Tried in order until one succeeds:
+#   livepatch  run kcarectl / canonical-livepatch (patches the RUNNING kernel, no restart)
+#   kexec      load the new kernel and jump into it (skips firmware/bootloader; needs kexec-tools)
+#   reboot     normal reboot
+#   none       never act; just flag "restart pending" in `autopkg status`
+strategy = ["livepatch", "kexec", "reboot"]
+reboot_window = ""          # e.g. "03:00-05:00": kexec/reboot only inside this local-time window
+reboot_delay = "1m"         # warning (wall message) before the restart
+min_reboot_interval = "6h"  # loop guard: refuse to restart again sooner than this
+reboot_if_required = true   # also restart (plain reboot) when updates need it but the kernel is unchanged
+livepatch_command = ""      # empty = auto-detect, or e.g. "/usr/bin/kcarectl --update"
+
+[shim]
+allow_readonly = true       # let `apt search`, `dnf info`, `apt -s install`... through
+auto_queue = false          # turn `apt install foo` into a queued task instead of an error
+allow_raw = true            # allow `autopkg raw apt-get ...` as a logged escape hatch

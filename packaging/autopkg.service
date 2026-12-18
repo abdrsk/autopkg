@@ -1,0 +1,19 @@
+[Unit]
+Description=autopkg - scheduled automatic updates for apt/dnf
+Documentation=file:///usr/local/share/doc/autopkg/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/autopkg daemon
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=30
+# A SIGTERM never interrupts dpkg/rpm: the daemon finishes the current cycle first.
+TimeoutStopSec=30min
+# Don't kill the package manager children if the unit is restarted by hand.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

@@ -28,4 +28,4 @@ webhook_url = "https://chat.example.org/hooks/fleet"
 
 [shim]
 message = "Patching is automatic here. Need a package? autopkg install <name>  (policy: wiki/patching)"
-auto_queue = true           # `apt install foo` becomes a queued task
+mode = "queue"              # `apt install foo` becomes a queued task

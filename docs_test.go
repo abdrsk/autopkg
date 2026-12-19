@@ -46,7 +46,7 @@ func TestDefaultConfigFileMatchesBuiltInDefaults(t *testing.T) {
 	sort.Strings(inFile)
 	var want []string
 	for _, k := range configKeys() {
-		if k != "kernel.livepatch_command" { // deprecated alias, intentionally absent
+		if k != "kernel.livepatch_command" && k != "shim.auto_queue" { // deprecated aliases, intentionally absent
 			want = append(want, k)
 		}
 	}

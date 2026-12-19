@@ -135,6 +135,13 @@ webhook_url = ""            # POSTs {"event","host","message","time"} as JSON.  
 # The /usr/local/bin/{apt,apt-get,dnf,yum} shim
 [shim]
 allow_readonly = true       # let `apt search`, `dnf info`, `apt -s install`, ... through
-auto_queue = false          # turn `apt install foo` into a queued task instead of an error
+mode = "block"              # what `apt/dnf install|remove foo` does:
+                            #   block  refuse, explain how to use autopkg           (default)
+                            #   queue  turn it into a task that runs at the next update cycle
+                            #   now    do it immediately, but THROUGH autopkg: wait for a running update,
+                            #          run the safety checks, refresh the lists, install, tidy up
+lock_wait = "30m"           # mode "now" / `autopkg install --now`: how long to wait for a running autopkg operation
+then_update = false         # mode "now": afterwards also run a full update cycle (without the kernel step)
+confirm = true              # mode "now": ask "Continue? [Y/n]" on a terminal unless -y was given
 allow_raw = true            # allow `autopkg raw apt-get ...` (a logged escape hatch)
 message = ""                # extra line shown when a call is blocked.   example: "Patching policy: see wiki/patching"

@@ -167,8 +167,26 @@ Delivery problems are logged, never fatal. The same failure text as the previous
 | key | type | default | |
 |---|---|---|---|
 | `shim.allow_readonly` | bool | `true` | Pass `search`, `show`, `info`, `list`, `policy`, simulations (`apt -s`) ... through to the real tool. |
-| `shim.auto_queue` | bool | `false` | `apt install foo` / `dnf remove foo` becomes a queued task (exit 0) instead of an error. Subject to `tasks.*` policy. |
+| `shim.mode` | string | `"block"` | What `apt`/`apt-get`/`dnf`/`yum` `install`, `remove`, `purge`, `erase` do: `block` (refuse and explain), `queue` (becomes a task for the next cycle, exit 0), `now` (do it immediately, through autopkg; see below). |
+| `shim.lock_wait` | duration | `"30m"` | Mode `now` and `autopkg install --now`: how long to wait for a running autopkg operation (a cycle, another install) before giving up. Minimum 1s. |
+| `shim.then_update` | bool | `false` | Mode `now`: after the change, also run a full update cycle, **without** the kernel/restart step (so typing `apt install` never reboots the machine). |
+| `shim.confirm` | bool | `true` | Mode `now`: on a terminal, ask `Continue? [Y/n]` unless `-y` / `--yes` / `--assume-yes` was given. Scripts (no terminal) are never asked. |
 | `shim.allow_raw` | bool | `true` | Allow `autopkg raw <tool> ...`: the real tool, under the lock, logged to the system log. |
 | `shim.message` | string | `""` | Extra line shown whenever a call is blocked. |
+| `shim.auto_queue` | bool | `false` | **Deprecated**: `true` means `shim.mode = "queue"` (ignored if `mode` is set). |
 
 The shim fails closed: a subcommand it does not recognise is blocked, and a broken config file means default (blocking) behaviour.
+
+### `shim.mode = "now"`: install through autopkg
+
+`sudo apt install htop` (or `dnf install`, `yum install`, `apt-get remove` ...) is carried out by autopkg itself, in the same careful steps as `autopkg install --now`:
+
+1. policy check: `tasks.protected` / `allow` / `deny` (so `apt remove sudo` is still refused)
+2. **wait for the run lock**: if an update cycle or another install is running in the background, say so and wait up to `shim.lock_wait`, then proceed. Nothing runs at the same time as anything else
+3. preflight (free space, dpkg state), refresh the package lists (the "update" half)
+4. the install / remove, with `-y` and non-interactive settings
+5. queued tasks that this change made redundant are dropped, so the next cycle does not repeat them
+6. services that now run stale libraries are restarted (the usual `services.*` rules, including the blacklist and verification)
+7. with `shim.then_update = true`: a full update cycle, minus the kernel step
+
+Only what can be done faithfully is handled: **plain package names**. Versions (`foo=1.2`), local files (`./x.deb`), repository options (`--enablerepo`, `-t`, `--no-install-recommends`, ...) are refused with an explanation rather than silently dropped; use `autopkg raw` for those. Changing packages needs root; run it with `sudo`. Anything autopkg starts itself (hooks, health checks) bypasses the shim automatically, so hooks can call `apt` without deadlocking on the lock autopkg holds.

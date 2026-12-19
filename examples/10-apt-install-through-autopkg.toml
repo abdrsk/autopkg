@@ -1,0 +1,17 @@
+# People keep typing `sudo apt install foo` / `sudo dnf install foo`. Let them,
+# but have autopkg do the work, so it can never collide with the nightly update:
+# it waits for a running cycle, runs the safety checks, refreshes the lists,
+# installs, drops now-redundant queued tasks and restarts affected services.
+#
+# Only plain package names are handled; versions, .deb/.rpm files and repository
+# options are refused with a hint (use `autopkg raw ...` for those).
+
+[shim]
+mode = "now"
+lock_wait = "45m"           # a long update cycle may be running
+then_update = false         # true: also run a full update (no reboot) after each install
+confirm = true              # ask [Y/n] on a terminal unless -y was given
+message = "Installs go through autopkg (waits for running updates)."
+
+[tasks]
+deny = ["telnet*", "rsh-*"]         # still enforced for interactive installs

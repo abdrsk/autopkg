@@ -22,6 +22,7 @@ A file only needs the keys that differ from the defaults. Remember that an array
 | `06-custom-livepatch-command-elivepatch.toml` | your own live patch source | the `command` source, e.g. an elivepatch client behind a wrapper script |
 | `07-lockdown-allowlist.toml` | locked-down appliance | task allow-list, nothing removable, no `raw` escape hatch, restart allow-list |
 | `08-dry-run-trial.toml` | first day on a new machine | never restarts, debug logging, strict limits, every event notified |
+| `10-apt-install-through-autopkg.toml` | people who type `apt install` | `shim.mode = "now"`: the install runs through autopkg, waits for background work, never collides |
 | `09-kexec-with-monthly-reboot.toml` | kexec normally, real reboot monthly | `strategy = ["kexec","reboot"]` + `full_reboot_every = "30d"` |
 
 ## Recipes
@@ -72,10 +73,17 @@ A cycle that trips a limit fails loudly and changes nothing. After you have look
 hold = ["postgresql-16"]
 ```
 
-**Let a restricted set of people install things without root-level free-for-all**
+**Let `apt install` work, but through autopkg** (never collides with a running update)
 ```toml
 [shim]
-auto_queue = true            # `apt install htop` is queued, not run
+mode = "now"
+lock_wait = "45m"
+```
+
+**Queue `apt install` for the next cycle instead, and only allow a few packages**
+```toml
+[shim]
+mode = "queue"               # `apt install htop` is queued, not run
 [tasks]
 allow = ["htop", "tmux", "nginx*"]
 ```

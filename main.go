@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 const usage = `autopkg - scheduled, locked, auto-updating wrapper around apt and dnf
 
@@ -30,8 +30,9 @@ commands:
         -no-services             skip service restarts
         -no-kernel               skip the kernel / restart step
   kernel                         run only the kernel step (live patch / kexec / reboot)
-  install|remove|purge [--now] PKG...
-                                 queue a change for the next update (or do it now)
+  install|remove|purge [--now [--update]] PKG...
+                                 queue a change for the next update, or do it now
+                                 (waits for running autopkg work; --update also runs a cycle)
   tasks [list]                   show the task queue
   tasks cancel ID | retry | clear
   status [-json]                 schedule, queue, kernel and restart state
@@ -250,6 +251,7 @@ func (a *App) cmdKernel() error {
 func (a *App) cmdChange(action string, args []string) error {
 	fs := flag.NewFlagSet(action, flag.ContinueOnError)
 	now := fs.Bool("now", false, "apply immediately instead of queueing")
+	thenUpdate := fs.Bool("update", false, "with --now: also run a full update cycle afterwards (without the kernel step)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -269,29 +271,8 @@ func (a *App) cmdChange(action string, args []string) error {
 			id, action, strings.Join(pkgs, " "))
 		return nil
 	}
-	l, err := a.lockOrWait(15 * time.Minute)
-	if err != nil {
-		return err
-	}
-	defer l.release()
-	ctx := context.Background()
-	if err := a.preflight(ctx); err != nil {
-		return fmt.Errorf("preflight: %w", err)
-	}
-	rctx, cancel := context.WithTimeout(ctx, a.cfg.Update.RefreshTimeout)
-	defer cancel()
-	if err := a.be.Refresh(rctx); err != nil {
-		return err
-	}
-	slog.Warn("manual package change", "action", action, "packages", pkgs, "uid", os.Getuid(), "sudo_user", os.Getenv("SUDO_USER"))
-	audit(fmt.Sprintf("manual %s --now %s (%s)", action, strings.Join(pkgs, " "), whoAmI()))
-	switch action {
-	case "install":
-		return a.be.Install(ctx, pkgs)
-	case "remove":
-		return a.be.Remove(ctx, pkgs)
-	}
-	return a.be.Purge(ctx, pkgs)
+	a.stop = stopOnSignal()
+	return a.changeNow(context.Background(), action, pkgs, nowOpts{LockWait: a.cfg.Shim.LockWait, ThenUpdate: *thenUpdate})
 }
 
 func (a *App) cmdTasks(args []string) error {
@@ -531,7 +512,8 @@ func cmdCheckConfig(cfg *Config, path string) int {
 	fmt.Printf("kernel strategy      %v, window %s, delay %s\n", cfg.Kernel.Strategy, orDash(cfg.Kernel.RebootWindow), cfg.Kernel.RebootDelay)
 	fmt.Printf("live patch sources   %v (max age %s)\n", cfg.Kernel.Livepatch.Sources, cfg.Kernel.Livepatch.MaxAge)
 	fmt.Printf("notify               %v command=%s webhook=%v\n", cfg.Notify.On, orDash(cfg.Notify.Command), cfg.Notify.WebhookURL != "")
-	fmt.Printf("shim                 readonly passthrough=%v auto_queue=%v raw=%v\n", cfg.Shim.AllowReadonly, cfg.Shim.AutoQueue, cfg.Shim.AllowRaw)
+	fmt.Printf("shim                 mode=%s readonly passthrough=%v raw=%v lock_wait=%s then_update=%v confirm=%v\n",
+		cfg.Shim.Mode, cfg.Shim.AllowReadonly, cfg.Shim.AllowRaw, cfg.Shim.LockWait, cfg.Shim.ThenUpdate, cfg.Shim.Confirm)
 	return 0
 }
 

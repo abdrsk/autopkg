@@ -90,7 +90,11 @@ type Config struct {
 	}
 	Shim struct {
 		AllowReadonly bool
-		AutoQueue     bool
+		Mode          string // block | queue | now: what `apt install foo` does
+		LockWait      time.Duration
+		ThenUpdate    bool
+		Confirm       bool
+		AutoQueue     bool // deprecated: same as Mode = "queue"
 		AllowRaw      bool
 		Message       string
 	}
@@ -132,6 +136,9 @@ func defaultConfig() *Config {
 	c.Kernel.Livepatch.Sources = []string{"repo", "vendor"}
 	c.Notify.On = []string{"failure", "reboot"}
 	c.Shim.AllowReadonly = true
+	c.Shim.Mode = "block"
+	c.Shim.LockWait = 30 * time.Minute
+	c.Shim.Confirm = true
 	c.Shim.AllowRaw = true
 	return c
 }
@@ -381,10 +388,19 @@ func (d *decoder) decode(c *Config, doc map[string]any) {
 
 	sh := d.table(doc, "shim")
 	d.boolean(sh, "shim", "allow_readonly", &c.Shim.AllowReadonly)
-	d.boolean(sh, "shim", "auto_queue", &c.Shim.AutoQueue)
+	_, modeGiven := sh["mode"]
+	d.str(sh, "shim", "mode", &c.Shim.Mode)
+	d.dur(sh, "shim", "lock_wait", &c.Shim.LockWait)
+	d.boolean(sh, "shim", "then_update", &c.Shim.ThenUpdate)
+	d.boolean(sh, "shim", "confirm", &c.Shim.Confirm)
+	d.boolean(sh, "shim", "auto_queue", &c.Shim.AutoQueue) // deprecated
 	d.boolean(sh, "shim", "allow_raw", &c.Shim.AllowRaw)
 	d.str(sh, "shim", "message", &c.Shim.Message)
 	d.leftovers("shim", sh)
+	if c.Shim.AutoQueue && !modeGiven {
+		slog.Warn("shim.auto_queue is deprecated; use shim.mode = \"queue\"")
+		c.Shim.Mode = "queue"
+	}
 
 	d.leftovers("", doc)
 }
@@ -504,6 +520,14 @@ func (c *Config) validate() []string {
 	}
 	if _, err := inWindow(c.Kernel.RebootWindow, time.Now()); err != nil {
 		add("kernel.reboot_window: %v", err)
+	}
+	switch c.Shim.Mode {
+	case "block", "queue", "now":
+	default:
+		add(`shim.mode must be "block", "queue" or "now"`)
+	}
+	if c.Shim.LockWait < time.Second {
+		add("shim.lock_wait must be at least 1s")
 	}
 	for _, ev := range c.Notify.On {
 		switch ev {

@@ -1309,3 +1309,213 @@ func TestFullRebootConfigValidation(t *testing.T) {
 		t.Error("5m is far too short and must be rejected")
 	}
 }
+
+// ------------------------------------------------------------ shim modes & immediate changes
+
+func TestShimDecide(t *testing.T) {
+	cfg := defaultConfig()
+	kind := func(tool, args string) shimDecision { return shimDecide(tool, strings.Fields(args), cfg) }
+
+	// block (default)
+	if d := kind("apt", "install -y htop"); d.kind != shimBlock {
+		t.Fatalf("default mode must block: %+v", d)
+	}
+	if d := kind("apt", "search htop"); d.kind != shimPass {
+		t.Fatal("read-only passes through in every mode")
+	}
+
+	cfg.Shim.Mode = "now"
+	d := kind("apt", "install -y htop tmux")
+	if d.kind != shimNow || d.action != "install" || !reflect.DeepEqual(d.pkgs, []string{"htop", "tmux"}) || !d.yes {
+		t.Fatalf("%+v", d)
+	}
+	if d := kind("dnf", "erase htop"); d.kind != shimNow || d.action != "remove" {
+		t.Fatalf("dnf erase: %+v", d)
+	}
+	if d := kind("apt-get", "purge htop"); d.action != "purge" {
+		t.Fatalf("purge: %+v", d)
+	}
+	// things that would be silently altered are refused, with a reason
+	for _, args := range []string{"install htop=1.0", "install ./x.deb", "install -t bookworm-backports htop",
+		"install --no-install-recommends htop", "install", "install --enablerepo=epel htop"} {
+		if d := kind("apt", args); d.kind != shimBlock || d.why == "" {
+			t.Errorf("%q must be refused with an explanation, got %+v", args, d)
+		}
+	}
+	// -q is harmless
+	if d := kind("apt-get", "-qq install htop"); d.kind != shimNow {
+		t.Errorf("-qq: %+v", d)
+	}
+	// upgrades etc. are never handled by the shim, whatever the mode
+	for _, args := range []string{"upgrade", "dist-upgrade", "update", "autoremove", "full-upgrade"} {
+		if d := kind("apt", args); d.kind != shimBlock {
+			t.Errorf("%q must stay blocked in now mode: %+v", args, d)
+		}
+	}
+	cfg.Shim.Mode = "queue"
+	if d := kind("apt", "install htop"); d.kind != shimQueue {
+		t.Fatalf("queue: %+v", d)
+	}
+	cfg.Shim.AllowReadonly = false
+	if d := kind("apt", "search htop"); d.kind == shimPass {
+		t.Fatal("allow_readonly=false must block searches")
+	}
+}
+
+func TestShimConfig(t *testing.T) {
+	dir := t.TempDir()
+	write := func(s string) string {
+		p := filepath.Join(dir, "c.toml")
+		os.WriteFile(p, []byte(s), 0o600)
+		return p
+	}
+	cfg, err := loadConfig(write("[shim]\nmode = \"now\"\nlock_wait = \"45m\"\nthen_update = true\nconfirm = false\n"))
+	if err != nil || cfg.Shim.Mode != "now" || cfg.Shim.LockWait != 45*time.Minute || !cfg.Shim.ThenUpdate || cfg.Shim.Confirm {
+		t.Fatalf("%v %+v", err, cfg.Shim)
+	}
+	if cfg, err := loadConfig(write("[shim]\nauto_queue = true\n")); err != nil || cfg.Shim.Mode != "queue" {
+		t.Fatalf("deprecated auto_queue must mean mode=queue: %v %+v", err, cfg.Shim)
+	}
+	if cfg, err := loadConfig(write("[shim]\nauto_queue = true\nmode = \"block\"\n")); err != nil || cfg.Shim.Mode != "block" {
+		t.Fatalf("an explicit mode wins over auto_queue: %v %+v", err, cfg.Shim)
+	}
+	for _, bad := range []string{"[shim]\nmode = \"yolo\"\n", "[shim]\nlock_wait = \"0s\"\n"} {
+		if _, err := loadConfig(write(bad)); err == nil {
+			t.Errorf("%q must be rejected", bad)
+		}
+	}
+}
+
+func TestChangeNowSteps(t *testing.T) {
+	a, f, sb := stubApp(t)
+	sb.services = []string{"nginx.service"}
+	f.capture[systemctlBin+" is-active -- nginx.service"] = "active\n"
+	a.queueTask("install", []string{"htop"})        // made redundant by the change below
+	a.queueTask("install", []string{"htop", "vim"}) // only partly covered: must stay
+	a.queueTask("remove", []string{"htop"})         // different action: must stay
+
+	if err := a.changeNow(context.Background(), "install", []string{"htop"}, nowOpts{LockWait: time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	var steps []string
+	for _, c := range f.calls {
+		if c.name == "stub" {
+			steps = append(steps, c.args[0])
+		}
+	}
+	if !reflect.DeepEqual(steps, []string{"refresh", "install htop"}) {
+		t.Errorf("steps: %v", steps)
+	}
+	if !f.called("try-restart -- nginx.service") {
+		t.Error("services running stale code should be restarted afterwards")
+	}
+	var left []string
+	for _, tk := range state(t, a).Tasks {
+		left = append(left, tk.Action+":"+strings.Join(tk.Packages, ","))
+	}
+	if !reflect.DeepEqual(left, []string{"install:htop,vim", "remove:htop"}) {
+		t.Errorf("only the covered task may be dropped, left: %v", left)
+	}
+	if _, err := os.Stat(a.paths.RunLock); err != nil {
+		t.Error("lock file expected")
+	}
+	if l, err := acquire(a.paths.RunLock, 0); err != nil {
+		t.Errorf("the lock must be released afterwards: %v", err)
+	} else {
+		l.release()
+	}
+}
+
+func TestChangeNowWaitsForBackgroundCycle(t *testing.T) {
+	a, f, _ := stubApp(t)
+	bg, err := acquire(a.paths.RunLock, 0) // a cycle is "running" in the background
+	if err != nil {
+		t.Fatal(err)
+	}
+	// too impatient: gives up, changes nothing
+	if err := a.changeNow(context.Background(), "install", []string{"htop"}, nowOpts{LockWait: 100 * time.Millisecond}); !errors.Is(err, errLockBusy) {
+		t.Fatalf("expected lock busy, got %v", err)
+	}
+	if f.called("install htop") || f.called("refresh") {
+		t.Fatal("nothing may run while another operation holds the lock")
+	}
+	// patient: the background cycle finishes, then the install runs
+	done := make(chan error, 1)
+	go func() {
+		done <- a.changeNow(context.Background(), "install", []string{"htop"}, nowOpts{LockWait: 10 * time.Second})
+	}()
+	time.Sleep(700 * time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("must not proceed while the lock is held")
+	default:
+	}
+	bg.release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !f.called("install htop") {
+		t.Fatal("install did not run after the lock was released")
+	}
+}
+
+func TestChangeNowRefusals(t *testing.T) {
+	a, f, sb := stubApp(t)
+	if err := a.changeNow(context.Background(), "remove", []string{"sudo"}, nowOpts{LockWait: time.Second}); err == nil {
+		t.Error("protected package must be refused even for an immediate change")
+	}
+	if err := a.changeNow(context.Background(), "install", []string{"--evil"}, nowOpts{LockWait: time.Second}); err == nil {
+		t.Error("invalid name accepted")
+	}
+	a.cfg.Safety.MinFreeVarMB = 1 << 30
+	if err := a.changeNow(context.Background(), "install", []string{"htop"}, nowOpts{LockWait: time.Second}); err == nil || !strings.Contains(err.Error(), "preflight") {
+		t.Errorf("preflight must apply: %v", err)
+	}
+	a.cfg.Safety.MinFreeVarMB = 0
+	if f.called("install") {
+		t.Error("nothing may be installed after a refusal")
+	}
+	// a failing install is reported and leaves queued tasks alone
+	a.be = failingInstall{sb}
+	a.queueTask("install", []string{"htop"})
+	if err := a.changeNow(context.Background(), "install", []string{"htop"}, nowOpts{LockWait: time.Second}); err == nil {
+		t.Fatal("failure must be reported")
+	}
+	if len(state(t, a).Tasks) != 1 {
+		t.Error("a failed change must not drop the queued task")
+	}
+}
+
+type failingInstall struct{ *stubBackend }
+
+func (failingInstall) Install(context.Context, []string) error {
+	return errors.New("E: unable to locate package")
+}
+
+func TestChangeNowThenUpdateSkipsKernelStep(t *testing.T) {
+	a, f, sb := stubApp(t)
+	sb.reboot = true
+	a.cfg.Kernel.Strategy = []string{"reboot"}
+	kernelFiles(t, a, "6.8.0-49-generic", "6.8.0-49-generic", "6.8.0-51-generic") // a restart would be due
+	if err := a.changeNow(context.Background(), "install", []string{"htop"}, nowOpts{LockWait: time.Second, ThenUpdate: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !f.called("upgrade") {
+		t.Error("then_update should run the upgrade")
+	}
+	if f.called("systemctl reboot") || f.called("systemctl kexec") {
+		t.Fatal("typing apt install must never restart the machine")
+	}
+}
+
+func TestChildProcessesBypassTheShim(t *testing.T) {
+	found := false
+	for _, e := range baseEnv() {
+		if e == "AUTOPKG_ACTIVE=1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("processes started by autopkg must carry AUTOPKG_ACTIVE=1 so a hook calling `apt` cannot deadlock on autopkg's own lock")
+	}
+}

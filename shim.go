@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"fmt"
 	"log/syslog"
 	"os"
@@ -65,6 +67,8 @@ var valueOpts = map[string]bool{
 type shimCall struct {
 	sub       string   // first non-option argument ("" if none)
 	rest      []string // non-option arguments after sub
+	opts      []string // every other option seen
+	yes       bool     // -y / --yes / --assume-yes
 	simulate  bool     // apt -s / --simulate / --dry-run
 	infoFlags bool     // --version / --help / -h
 }
@@ -78,9 +82,12 @@ func parseShimArgs(args []string) shimCall {
 			continue
 		case a == "-s" || a == "--simulate" || a == "--dry-run" || a == "--just-print" || a == "--no-act":
 			c.simulate = true
+		case a == "-y" || a == "--yes" || a == "--assume-yes":
+			c.yes = true
 		case a == "--version" || a == "--help" || a == "-h" || a == "-v" && c.sub == "":
 			c.infoFlags = true
 		case strings.HasPrefix(a, "-"):
+			c.opts = append(c.opts, a)
 			if valueOpts[a] && i+1 < len(args) {
 				i++
 			}
@@ -106,44 +113,162 @@ func (c shimCall) readonly(tool string) bool {
 	return dnfReadonly[c.sub]
 }
 
-func shimMain(tool string, args []string, cfg *Config) int {
-	call := parseShimArgs(args)
-	real := shimTools[tool]
+// Options that change nothing about WHAT is installed. Any other option
+// (--enablerepo, -t release, --no-install-recommends, ...) is refused in
+// queue/now mode rather than silently dropped.
+var harmlessOpts = map[string]bool{"-q": true, "-qq": true, "--quiet": true}
 
-	if cfg.Shim.AllowReadonly && call.readonly(tool) {
-		argv := append([]string{real}, args...)
-		err := syscall.Exec(real, argv, os.Environ())
-		fmt.Fprintf(os.Stderr, "autopkg: cannot exec %s: %v\n", real, err)
-		return 127
-	}
-
-	// Optionally turn simple install/remove into queued tasks.
-	if cfg.Shim.AutoQueue {
-		action := map[string]string{"install": "install", "remove": "remove", "purge": "purge", "erase": "remove"}[call.sub]
-		if action != "" && validPackages(call.rest) == nil {
-			app := &App{cfg: cfg, paths: defaultPaths()}
-			id, err := app.queueTask(action, call.rest)
-			if err == nil {
-				audit(fmt.Sprintf("queued via shim: %s %s (%s)", action, strings.Join(call.rest, " "), whoAmI()))
-				fmt.Fprintf(os.Stderr, "autopkg: queued task #%d (%s %s); it runs at the next update cycle\n",
-					id, action, strings.Join(call.rest, " "))
-				return 0
-			}
-			fmt.Fprintf(os.Stderr, "autopkg: could not queue: %v\n", err)
+func (c shimCall) unsupportedOpts() []string {
+	var bad []string
+	for _, o := range c.opts {
+		if !harmlessOpts[o] {
+			bad = append(bad, o)
 		}
 	}
+	return bad
+}
 
+type shimKind int
+
+const (
+	shimPass shimKind = iota
+	shimBlock
+	shimQueue
+	shimNow
+)
+
+type shimDecision struct {
+	kind   shimKind
+	action string // install | remove | purge
+	pkgs   []string
+	yes    bool
+	why    string // extra explanation for a block
+}
+
+var shimActions = map[string]string{"install": "install", "remove": "remove", "purge": "purge", "erase": "remove"}
+
+// shimDecide is the whole policy of the shim, kept free of side effects.
+func shimDecide(tool string, args []string, cfg *Config) shimDecision {
+	call := parseShimArgs(args)
+	if cfg.Shim.AllowReadonly && call.readonly(tool) {
+		return shimDecision{kind: shimPass}
+	}
+	action := shimActions[call.sub]
+	if action == "" || (cfg.Shim.Mode != "queue" && cfg.Shim.Mode != "now") {
+		return shimDecision{kind: shimBlock}
+	}
+	if err := validPackages(call.rest); err != nil {
+		return shimDecision{kind: shimBlock, why: fmt.Sprintf("only plain package names are handled automatically (%v); for versions, files or other forms use `autopkg raw %s ...`", err, tool)}
+	}
+	if bad := call.unsupportedOpts(); len(bad) > 0 {
+		return shimDecision{kind: shimBlock, why: fmt.Sprintf("option(s) %s are not supported in automatic mode and would be ignored; use `autopkg raw %s ...` if you really need them", strings.Join(bad, " "), tool)}
+	}
+	kind := shimQueue
+	if cfg.Shim.Mode == "now" {
+		kind = shimNow
+	}
+	return shimDecision{kind: kind, action: action, pkgs: call.rest, yes: call.yes}
+}
+
+func execReal(real string, args []string) int {
+	err := syscall.Exec(real, append([]string{real}, args...), os.Environ())
+	fmt.Fprintf(os.Stderr, "autopkg: cannot exec %s: %v\n", real, err)
+	return 127
+}
+
+func shimMain(tool string, args []string, cfg *Config) int {
+	real := shimTools[tool]
+	// Anything autopkg itself starts (hooks, health checks) must reach the
+	// real tool, or it would wait for the lock autopkg is holding.
+	if os.Getenv("AUTOPKG_ACTIVE") == "1" {
+		return execReal(real, args)
+	}
+	d := shimDecide(tool, args, cfg)
+	switch d.kind {
+	case shimPass:
+		return execReal(real, args)
+	case shimQueue:
+		app := &App{cfg: cfg, paths: defaultPaths()}
+		id, err := app.queueTask(d.action, d.pkgs)
+		if err == nil {
+			audit(fmt.Sprintf("queued via shim: %s %s (%s)", d.action, strings.Join(d.pkgs, " "), whoAmI()))
+			fmt.Fprintf(os.Stderr, "autopkg: queued task #%d (%s %s); it runs at the next update cycle\n",
+				id, d.action, strings.Join(d.pkgs, " "))
+			return 0
+		}
+		fmt.Fprintf(os.Stderr, "autopkg: could not queue: %v\n", err)
+		return 1
+	case shimNow:
+		return shimRunNow(tool, d, cfg)
+	}
+	return shimBlocked(real, args, d, cfg)
+}
+
+func backendFor(tool string) string {
+	if strings.HasPrefix(tool, "apt") {
+		return "apt"
+	}
+	return "dnf"
+}
+
+func stdinIsTerminal() bool {
+	fi, err := os.Stdin.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// shimRunNow performs the change immediately, but through autopkg's own steps
+// (wait for the lock, preflight, refresh, install, clean up) so it can never
+// collide with a cycle running in the background.
+func shimRunNow(tool string, d shimDecision, cfg *Config) int {
+	if os.Geteuid() != 0 {
+		fmt.Fprintln(os.Stderr, "autopkg: changing packages needs root (use sudo)")
+		return 1
+	}
+	r := execRunner{}
+	be, err := detectBackend(backendFor(tool), r, cfg)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "autopkg:", err)
+		return 1
+	}
+	app := &App{cfg: cfg, paths: defaultPaths(), run: r, be: be, stop: stopOnSignal()}
+	if err := app.taskPolicy(d.action, d.pkgs); err != nil {
+		fmt.Fprintln(os.Stderr, "autopkg:", err)
+		return 1
+	}
+	if cfg.Shim.Confirm && !d.yes && stdinIsTerminal() {
+		fmt.Fprintf(os.Stderr, "autopkg: will %s %s through autopkg (waits for running updates, refreshes package lists, restarts affected services). Continue? [Y/n] ",
+			d.action, strings.Join(d.pkgs, " "))
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		if a := strings.ToLower(strings.TrimSpace(line)); strings.HasPrefix(a, "n") {
+			fmt.Fprintln(os.Stderr, "autopkg: cancelled")
+			return 1
+		}
+	}
+	err = app.changeNow(context.Background(), d.action, d.pkgs, nowOpts{LockWait: cfg.Shim.LockWait, ThenUpdate: cfg.Shim.ThenUpdate})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "autopkg:", err)
+		return 1
+	}
+	return 0
+}
+
+func shimBlocked(real string, args []string, d shimDecision, cfg *Config) int {
+	call := parseShimArgs(args)
 	name := filepath.Base(real)
 	audit(fmt.Sprintf("blocked: %s %s (%s)", name, strings.Join(args, " "), whoAmI()))
 	if cfg.Shim.Message != "" {
 		fmt.Fprintln(os.Stderr, cfg.Shim.Message)
 	}
 	fmt.Fprintf(os.Stderr, `autopkg: direct '%s %s' is disabled on this host (updates are managed automatically).
-
+`, name, call.sub)
+	if d.why != "" {
+		fmt.Fprintf(os.Stderr, "autopkg: %s\n", d.why)
+	}
+	fmt.Fprint(os.Stderr, `
   queue a change for the next update run:   autopkg install <pkg...>   |   autopkg remove <pkg...>
   apply a change right now, via autopkg:    autopkg install --now <pkg...>
   run a full update cycle now:              autopkg update
   see what is queued / scheduled:           autopkg tasks   |   autopkg status
-`, name, call.sub)
+`)
 	return 1
 }

@@ -22,7 +22,7 @@ type Runner interface {
 type execRunner struct{ dry bool }
 
 func baseEnv() []string {
-	return []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "HOME=/root"}
+	return []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "HOME=/root", "AUTOPKG_ACTIVE=1"}
 }
 
 func (r execRunner) Run(ctx context.Context, env []string, name string, args ...string) error {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand"
+	"os"
 	"strings"
 	"time"
 )
@@ -342,4 +343,101 @@ func (a *App) queueTask(action string, pkgs []string) (int, error) {
 		s.Tasks = append(s.Tasks, Task{ID: id, Action: action, Packages: pkgs, Added: time.Now()})
 	})
 	return id, err
+}
+
+// nowOpts tune an immediate package change.
+type nowOpts struct {
+	LockWait   time.Duration // how long to wait for a running autopkg operation
+	ThenUpdate bool          // run a full update cycle (without the kernel step) afterwards
+}
+
+// lockWithNotice takes the run lock, telling the person if it has to wait.
+func (a *App) lockWithNotice(wait time.Duration) (*fileLock, error) {
+	if err := os.MkdirAll(a.paths.StateDir, 0o700); err != nil {
+		return nil, err
+	}
+	l, err := acquire(a.paths.RunLock, 0)
+	if err == nil {
+		return l, nil
+	}
+	if !errors.Is(err, errLockBusy) {
+		return nil, err
+	}
+	fmt.Fprintf(os.Stderr, "autopkg: another autopkg operation is running (probably an update cycle); waiting up to %s for it to finish...\n", wait)
+	if l, err = acquire(a.paths.RunLock, wait); err != nil {
+		return nil, fmt.Errorf("%w (waited %s)", err, wait)
+	}
+	return l, nil
+}
+
+// changeNow installs/removes packages immediately, but with the same care as a
+// cycle, so it cannot collide with one running in the background: it waits for
+// the run lock, runs the preflight checks, refreshes the package lists, makes
+// the change, drops queued tasks the change has made redundant, and restarts
+// services that now run stale code.
+func (a *App) changeNow(ctx context.Context, action string, pkgs []string, o nowOpts) error {
+	if !taskActions[action] {
+		return fmt.Errorf("unknown action %q", action)
+	}
+	if err := validPackages(pkgs); err != nil {
+		return err
+	}
+	if err := a.taskPolicy(action, pkgs); err != nil {
+		return err
+	}
+	lock, err := a.lockWithNotice(o.LockWait)
+	if err != nil {
+		return err
+	}
+	defer lock.release()
+
+	if err := a.preflight(ctx); err != nil {
+		return fmt.Errorf("preflight: %w", err)
+	}
+	rctx, cancel := context.WithTimeout(ctx, a.cfg.Update.RefreshTimeout)
+	err = a.be.Refresh(rctx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("refreshing package metadata: %w", err)
+	}
+
+	slog.Warn("package change via autopkg", "action", action, "packages", pkgs, "uid", os.Getuid(), "sudo_user", os.Getenv("SUDO_USER"))
+	audit(fmt.Sprintf("now: %s %s (%s)", action, strings.Join(pkgs, " "), whoAmI()))
+	switch action {
+	case "install":
+		err = a.be.Install(ctx, pkgs)
+	case "remove":
+		err = a.be.Remove(ctx, pkgs)
+	default:
+		err = a.be.Purge(ctx, pkgs)
+	}
+	if err != nil {
+		return fmt.Errorf("%s %s: %w", action, strings.Join(pkgs, " "), err)
+	}
+
+	a.dropCoveredTasks(action, pkgs)
+	if _, serr := a.restartServices(ctx); serr != nil {
+		slog.Warn("the change succeeded, but restarting services afterwards failed", "err", serr)
+	}
+	if o.ThenUpdate {
+		return a.runUpdate(ctx, RunOpts{NoKernel: true})
+	}
+	return nil
+}
+
+// dropCoveredTasks removes queued tasks that this change has made redundant.
+func (a *App) dropCoveredTasks(action string, pkgs []string) {
+	a.record(func(s *State) {
+		kept := s.Tasks[:0]
+		for _, t := range s.Tasks {
+			covered := t.Action == action
+			for _, p := range t.Packages {
+				covered = covered && contains(pkgs, p)
+			}
+			if !covered {
+				kept = append(kept, t)
+			}
+		}
+		s.Tasks = kept
+	})
 }

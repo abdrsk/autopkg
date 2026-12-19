@@ -56,7 +56,10 @@ type State struct {
 	RebootPending bool           `json:"reboot_pending"`
 	RebootReason  string         `json:"reboot_reason,omitempty"`
 	LastReboot    time.Time      `json:"last_reboot"`
-	StaleSince    time.Time      `json:"stale_since"` // when a newer kernel than the running one was first seen
+	StaleSince    time.Time      `json:"stale_since"`            // when a newer kernel than the running one was first seen
+	BootID        string         `json:"boot_id"`                // identifies the boot we last looked at
+	LastFullBoot  time.Time      `json:"last_full_boot"`         // last boot that went through firmware (not kexec)
+	RestartMode   string         `json:"restart_mode,omitempty"` // "kexec" or "reboot": what WE triggered
 	PausedUntil   time.Time      `json:"paused_until"`
 	JitterNS      int64          `json:"jitter_ns"`
 	History       []HistoryEntry `json:"history,omitempty"`

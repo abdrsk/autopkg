@@ -118,8 +118,19 @@ autopkg compares the running kernel (`/proc/sys/kernel/osrelease`) with the newe
 | `kernel.min_reboot_interval` | duration | `"6h"` | Loop guard: refuse another restart this soon after the last (a machine that keeps booting the old kernel would otherwise reboot nightly). |
 | `kernel.reboot_if_required` | bool | `true` | Plain reboot when updates require it but the kernel did not change. If false it is only flagged as pending. |
 | `kernel.defer_if_logged_in` | bool | `false` | Keep a restart pending while `who` shows anyone logged in. A permanent tmux/ssh session then blocks restarts forever. |
+| `kernel.full_reboot_every` | duration | `"0s"` | `0` = off. Otherwise a **real reboot** is forced once the last full boot is older than this, even if no update is pending. Use it with `strategy = ["kexec", ...]`: kexec stays the normal way onto a new kernel, and this brings the machine through firmware now and then. Minimum 1h. See below. |
 
 Checks before every kexec/reboot, in this order: not paused, not vetoed by a failed health check, inside `reboot_window`, nobody logged in (if enabled), new kernel image and initramfs exist and are non-empty, package database clean (apt), loop guard, `pre_reboot` hook, `wall` message, delay. `kexec` first tries `kexec -s` (kexec_file_load, works under Secure Boot) and falls back to the classic syscall; if kexec is unavailable the chain moves on to the next mode.
+
+### Periodic full reboot (`kernel.full_reboot_every`)
+
+kexec skips firmware, bootloader and hardware re-initialisation. Firmware updates, microcode loaded by the firmware, devices that need a power cycle and the bootloader only get exercised by a real reboot. With `full_reboot_every = "30d"`:
+
+- A kernel update still goes in via your strategy (e.g. kexec).
+- autopkg remembers when the machine last booted **through firmware**. A boot that followed a kexec it triggered does not count; any other boot (its own reboot, a manual reboot, power loss) does. The first time it runs it counts from the current boot.
+- When that is older than the interval, a **plain reboot** is due, whatever the strategy says (except `none`, which only flags it). It obeys the same gates as any restart: `reboot_window`, pause, health veto, logged-in users, kernel/package readiness, `pre_reboot` hook, `reboot_delay`, loop guard. If it is due outside the window it stays pending and starts when the window opens.
+- If a kernel update and a due full reboot coincide, one reboot does both; kexec is skipped.
+- `autopkg status` shows the last full boot and when the next one is due.
 
 ### [kernel.livepatch]
 

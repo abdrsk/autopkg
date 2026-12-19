@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const version = "0.2.1"
+const version = "0.3.0"
 
 const usage = `autopkg - scheduled, locked, auto-updating wrapper around apt and dnf
 
@@ -371,6 +371,8 @@ type statusInfo struct {
 	NewestKernel  string    `json:"newest_kernel"`
 	RebootPending bool      `json:"restart_pending"`
 	RebootReason  string    `json:"restart_reason,omitempty"`
+	LastFullBoot  time.Time `json:"last_full_boot"`
+	FullRebootDue time.Time `json:"full_reboot_due,omitempty"`
 	TasksPending  int       `json:"tasks_pending"`
 	TasksFailed   int       `json:"tasks_failed"`
 }
@@ -387,7 +389,10 @@ func (a *App) status() (*statusInfo, error) {
 		LastRun: st.LastRun, LastSuccess: st.LastSuccess, LastError: st.LastError,
 		NextRun: nextRun(a.cfg, st, now, now), Paused: st.paused(now), PausedUntil: st.PausedUntil,
 		RunningKernel: running, NewestKernel: newestKernel(a.paths.Boot, running),
-		RebootPending: st.RebootPending, RebootReason: st.RebootReason,
+		RebootPending: st.RebootPending, RebootReason: st.RebootReason, LastFullBoot: st.LastFullBoot,
+	}
+	if e := a.cfg.Kernel.FullRebootEvery; e > 0 && !st.LastFullBoot.IsZero() {
+		i.FullRebootDue = st.LastFullBoot.Add(e)
 	}
 	for _, t := range st.Tasks {
 		if t.Failed {
@@ -438,6 +443,12 @@ func (a *App) cmdStatus(args []string) error {
 	fmt.Printf("kernel:         running %s, newest installed %s\n", i.RunningKernel, orDash(i.NewestKernel))
 	if i.RebootPending {
 		fmt.Printf("restart:        PENDING (%s)\n", i.RebootReason)
+	}
+	if !i.LastFullBoot.IsZero() {
+		fmt.Printf("last full boot: %s\n", ts(i.LastFullBoot))
+	}
+	if !i.FullRebootDue.IsZero() {
+		fmt.Printf("full reboot:    due %s (kernel.full_reboot_every=%s)\n", ts(i.FullRebootDue), a.cfg.Kernel.FullRebootEvery)
 	}
 	fmt.Printf("tasks:          %d pending, %d failed\n", i.TasksPending, i.TasksFailed)
 	return nil

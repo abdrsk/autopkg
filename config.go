@@ -76,6 +76,7 @@ type Config struct {
 		MinRebootInterval time.Duration
 		RebootIfRequired  bool
 		DeferIfLoggedIn   bool
+		FullRebootEvery   time.Duration // force a real reboot when the last one is older than this (0 = never)
 		Livepatch         struct {
 			Sources []string // repo | vendor | command, tried in order
 			Command string   // for the "command" source (e.g. an elivepatch client call)
@@ -357,6 +358,7 @@ func (d *decoder) decode(c *Config, doc map[string]any) {
 	d.dur(k, "kernel", "min_reboot_interval", &c.Kernel.MinRebootInterval)
 	d.boolean(k, "kernel", "reboot_if_required", &c.Kernel.RebootIfRequired)
 	d.boolean(k, "kernel", "defer_if_logged_in", &c.Kernel.DeferIfLoggedIn)
+	d.dur(k, "kernel", "full_reboot_every", &c.Kernel.FullRebootEvery)
 	var legacy string
 	d.str(k, "kernel", "livepatch_command", &legacy) // v0.1 name
 	lp := d.table(k, "livepatch")
@@ -496,6 +498,9 @@ func (c *Config) validate() []string {
 		default:
 			add("kernel.livepatch.sources: unknown source %q (repo, vendor, command)", s)
 		}
+	}
+	if c.Kernel.FullRebootEvery != 0 && c.Kernel.FullRebootEvery < time.Hour {
+		add("kernel.full_reboot_every must be 0 (off) or at least 1h")
 	}
 	if _, err := inWindow(c.Kernel.RebootWindow, time.Now()); err != nil {
 		add("kernel.reboot_window: %v", err)

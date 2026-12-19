@@ -109,6 +109,9 @@ reboot_delay = "1m"         # `wall` warning, then wait this long before restart
 min_reboot_interval = "6h"  # loop guard: no second restart sooner than this
 reboot_if_required = true   # also reboot when updates need it but the kernel did not change (glibc, ...)
 defer_if_logged_in = false  # hold a restart back while anyone is logged in
+full_reboot_every = "0s"    # 0 = off. Otherwise force a REAL reboot (through firmware) when the last one is older than
+                            # this, even if nothing is pending; kexec stays the normal way onto a new kernel.
+                            # example: "30d"   (see examples/09-kexec-with-monthly-reboot.toml)
 
 [kernel.livepatch]
 # Where live patches come from, tried in order:

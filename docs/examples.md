@@ -22,6 +22,7 @@ A file only needs the keys that differ from the defaults. Remember that an array
 | `06-custom-livepatch-command-elivepatch.toml` | your own live patch source | the `command` source, e.g. an elivepatch client behind a wrapper script |
 | `07-lockdown-allowlist.toml` | locked-down appliance | task allow-list, nothing removable, no `raw` escape hatch, restart allow-list |
 | `08-dry-run-trial.toml` | first day on a new machine | never restarts, debug logging, strict limits, every event notified |
+| `09-kexec-with-monthly-reboot.toml` | kexec normally, real reboot monthly | `strategy = ["kexec","reboot"]` + `full_reboot_every = "30d"` |
 
 ## Recipes
 
@@ -30,6 +31,14 @@ A file only needs the keys that differ from the defaults. Remember that an array
 [update]
 window = "00:00-05:00"
 [kernel]
+reboot_window = "03:00-05:00"
+```
+
+**kexec for updates, a real reboot every 30 days**
+```toml
+[kernel]
+strategy = ["kexec", "reboot"]
+full_reboot_every = "30d"
 reboot_window = "03:00-05:00"
 ```
 

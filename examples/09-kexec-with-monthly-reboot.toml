@@ -1,0 +1,17 @@
+# kexec for every kernel update (fast, no firmware delay), plus a REAL reboot
+# once a month so firmware, bootloader and hardware get a fresh start.
+#
+# Needs: kexec-tools. Without it kexec is skipped and updates fall through to
+# a normal reboot, so the machine is still patched.
+
+[kernel]
+strategy = ["kexec", "reboot"]    # kexec first; reboot only if kexec is unavailable or fails
+full_reboot_every = "30d"         # force a real reboot when the last one is older than this
+reboot_window = "03:00-05:00"     # both kinds of restart wait for this window
+reboot_delay = "2m"
+
+[health]
+services = ["nginx"]              # checked after every restart of the machine
+
+[notify]
+on = ["failure", "reboot", "pending"]

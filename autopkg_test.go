@@ -1125,3 +1125,187 @@ func TestDnfPlanUsesAssumeNoWithoutYes(t *testing.T) {
 		t.Errorf("upgrade args: %q", got)
 	}
 }
+
+// ------------------------------------------------------------ periodic full reboot
+
+func fakeBoot(t *testing.T, id string) {
+	oldID, oldUp := bootIDFn, uptimeFn
+	bootIDFn = func() string { return id }
+	uptimeFn = func() time.Duration { return time.Hour }
+	t.Cleanup(func() { bootIDFn, uptimeFn = oldID, oldUp })
+}
+
+func TestNoteBootTracksFullBoots(t *testing.T) {
+	a, _, _ := stubApp(t)
+	fakeBoot(t, "boot-1")
+	a.noteBoot()
+	st := state(t, a)
+	if st.BootID != "boot-1" || st.LastFullBoot.IsZero() {
+		t.Fatalf("first sight counts as a full boot: %+v", st)
+	}
+	first := st.LastFullBoot
+	a.noteBoot() // same boot: nothing changes
+	if !state(t, a).LastFullBoot.Equal(first) {
+		t.Fatal("same boot must not touch LastFullBoot")
+	}
+	// a boot that followed OUR kexec is not a full boot
+	a.record(func(s *State) { s.RestartMode = "kexec"; s.LastFullBoot = time.Now().Add(-10 * 24 * time.Hour) })
+	old := state(t, a).LastFullBoot
+	fakeBoot(t, "boot-2")
+	a.noteBoot()
+	if st := state(t, a); !st.LastFullBoot.Equal(old) || st.BootID != "boot-2" || st.RestartMode != "" {
+		t.Fatalf("kexec boot must keep LastFullBoot: %+v", st)
+	}
+	// our own reboot, or any unknown boot, is a full boot
+	a.record(func(s *State) { s.RestartMode = "reboot" })
+	fakeBoot(t, "boot-3")
+	a.noteBoot()
+	if !state(t, a).LastFullBoot.After(old) {
+		t.Fatal("reboot must reset LastFullBoot")
+	}
+	a.record(func(s *State) { s.LastFullBoot = old })
+	fakeBoot(t, "boot-4") // nobody told us: assume a full boot
+	a.noteBoot()
+	if !state(t, a).LastFullBoot.After(old) {
+		t.Fatal("unknown boot must count as full")
+	}
+}
+
+func TestFullRebootDue(t *testing.T) {
+	cfg := defaultConfig()
+	st := &State{LastFullBoot: time.Now().Add(-40 * 24 * time.Hour)}
+	if due, _ := fullRebootDue(cfg, st, time.Now()); due {
+		t.Fatal("off by default")
+	}
+	cfg.Kernel.FullRebootEvery = 30 * 24 * time.Hour
+	if due, why := fullRebootDue(cfg, st, time.Now()); !due || why == "" {
+		t.Fatal("40 days > 30 days")
+	}
+	st.LastFullBoot = time.Now().Add(-10 * 24 * time.Hour)
+	if due, _ := fullRebootDue(cfg, st, time.Now()); due {
+		t.Fatal("10 days < 30 days")
+	}
+	if due, _ := fullRebootDue(cfg, &State{}, time.Now()); due {
+		t.Fatal("unknown boot time must not trigger")
+	}
+}
+
+func fullRebootApp(t *testing.T) (*App, *fakeRunner) {
+	a, f, _ := stubApp(t)
+	fakeBoot(t, "boot-x")
+	a.cfg.Kernel.Strategy = []string{"kexec", "reboot"}
+	a.cfg.Kernel.FullRebootEvery = 30 * 24 * time.Hour
+	kernelFiles(t, a, "6.8.0-51-generic", "6.8.0-51-generic") // up to date
+	// fake kexec binary so the kexec path is available
+	kx := filepath.Join(t.TempDir(), "kexec")
+	os.WriteFile(kx, []byte("#!/bin/sh\n"), 0o755)
+	old := kexecPaths
+	kexecPaths = []string{kx}
+	t.Cleanup(func() { kexecPaths = old })
+	return a, f
+}
+
+func TestPeriodicFullRebootWhenNothingElseIsPending(t *testing.T) {
+	a, f := fullRebootApp(t)
+	a.noteBoot()
+	a.record(func(s *State) { s.LastFullBoot = time.Now().Add(-5 * 24 * time.Hour) })
+	if err := a.handleKernel(context.Background(), ""); err != nil || f.called("systemctl") {
+		t.Fatalf("not due yet: %v %v", err, f.calls)
+	}
+	a.record(func(s *State) { s.LastFullBoot = time.Now().Add(-31 * 24 * time.Hour) })
+	if err := a.handleKernel(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if !f.called("systemctl reboot") || f.called("kexec") {
+		t.Fatalf("a due full reboot must be a real reboot, never kexec: %v", f.calls)
+	}
+	if st := state(t, a); st.RestartMode != "reboot" {
+		t.Errorf("restart mode: %+v", st)
+	}
+}
+
+func TestKexecIsUsedWhileFullRebootIsNotDue(t *testing.T) {
+	a, f := fullRebootApp(t)
+	kernelFiles(t, a, "6.8.0-49-generic", "6.8.0-49-generic", "6.8.0-51-generic") // stale kernel
+	a.noteBoot()
+	a.record(func(s *State) { s.LastFullBoot = time.Now().Add(-5 * 24 * time.Hour) })
+	if err := a.handleKernel(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if !f.called("systemctl kexec") || f.called("systemctl reboot") {
+		t.Fatalf("kernel update should go in via kexec: %v", f.calls)
+	}
+	if st := state(t, a); st.RestartMode != "kexec" {
+		t.Errorf("restart mode: %+v", st)
+	}
+}
+
+func TestStaleKernelPlusDueFullRebootIsOneRealReboot(t *testing.T) {
+	a, f := fullRebootApp(t)
+	kernelFiles(t, a, "6.8.0-49-generic", "6.8.0-49-generic", "6.8.0-51-generic")
+	a.noteBoot()
+	a.record(func(s *State) { s.LastFullBoot = time.Now().Add(-40 * 24 * time.Hour) })
+	if err := a.handleKernel(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if !f.called("systemctl reboot") || f.called("kexec") || f.called("kcarectl") {
+		t.Fatalf("expected a single real reboot: %v", f.calls)
+	}
+}
+
+func TestFullRebootObeysGates(t *testing.T) {
+	a, f := fullRebootApp(t)
+	a.noteBoot()
+	a.record(func(s *State) { s.LastFullBoot = time.Now().Add(-40 * 24 * time.Hour) })
+	now := time.Now()
+	a.cfg.Kernel.RebootWindow = now.Add(2*time.Hour).Format("15:04") + "-" + now.Add(3*time.Hour).Format("15:04")
+	a.handleKernel(context.Background(), "")
+	if f.called("systemctl") || !state(t, a).RebootPending {
+		t.Fatal("a due full reboot outside the window must stay pending")
+	}
+	a.cfg.Kernel.RebootWindow = ""
+	a.handleKernel(context.Background(), "health check failed")
+	if f.called("systemctl") {
+		t.Fatal("health veto ignored")
+	}
+	a.cfg.Kernel.Strategy = []string{"none"}
+	a.handleKernel(context.Background(), "")
+	if f.called("systemctl") {
+		t.Fatal(`strategy "none" must never restart, even for the periodic reboot`)
+	}
+}
+
+func TestFullRebootResetsAfterTheBoot(t *testing.T) {
+	a, _ := fullRebootApp(t)
+	a.noteBoot()
+	a.record(func(s *State) {
+		s.LastFullBoot = time.Now().Add(-40 * 24 * time.Hour)
+		s.RestartMode = "reboot"
+		s.RebootPending = true
+		s.RebootReason = reasonInProgress
+	})
+	fakeBoot(t, "boot-after-reboot") // the machine came back
+	if err := a.handleKernel(context.Background(), ""); err != nil {
+		t.Fatal(err)
+	}
+	st := state(t, a)
+	if st.RebootPending || time.Since(st.LastFullBoot) > 2*time.Hour {
+		t.Fatalf("after the reboot nothing is due any more: %+v", st)
+	}
+}
+
+func TestFullRebootConfigValidation(t *testing.T) {
+	dir := t.TempDir()
+	write := func(s string) string {
+		p := filepath.Join(dir, "c.toml")
+		os.WriteFile(p, []byte(s), 0o600)
+		return p
+	}
+	cfg, err := loadConfig(write("[kernel]\nfull_reboot_every = \"30d\"\n"))
+	if err != nil || cfg.Kernel.FullRebootEvery != 30*24*time.Hour {
+		t.Fatalf("%v %+v", err, cfg.Kernel)
+	}
+	if _, err := loadConfig(write("[kernel]\nfull_reboot_every = \"5m\"\n")); err == nil {
+		t.Error("5m is far too short and must be rejected")
+	}
+}

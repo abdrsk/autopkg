@@ -1,4 +1,4 @@
-# autopkg 0.2.1
+# autopkg 0.3.0
 
 A Go wrapper around **apt** and **dnf** that keeps a server patched without anyone touching the package manager. Single static binary, standard library only.
 
@@ -6,13 +6,13 @@ A Go wrapper around **apt** and **dnf** that keeps a server patched without anyo
 - Blocks manual `apt` / `apt-get` / `dnf` / `yum` with a PATH shim; read-only calls pass through
 - Task queue (install / remove / purge) applied during each update; also drivable by hand
 - Restarts services that run outdated libraries (blacklist / include list), verifies they come back
-- Kernel: **live patch (from the distro repos, a vendor client, or your own command) → kexec → reboot**, with window, delay, loop guard
+- Kernel: **live patch (from the distro repos, a vendor client, or your own command) → kexec → reboot**, with window, delay, loop guard; optional **periodic full reboot** (`kernel.full_reboot_every`) so kexec doesn't skip firmware forever
 - Fail-safes: disk-space and dpkg-state preflight, plan limits, hooks (snapshots), health checks, notifications
 
 ## Install
 
 ```sh
-unzip autopkg-0.2.1.zip && cd autopkg
+unzip autopkg-0.3.0.zip && cd autopkg
 sudo ./install.sh --disable-competitors      # add --enable to start the service immediately
 sudo $EDITOR /etc/autopkg/config.toml        # a fully documented default config is installed
 autopkg check-config
@@ -27,7 +27,7 @@ sudo systemctl enable --now autopkg
 |---|---|
 | `/etc/autopkg/config.toml` | the documented **default config**: every option with its default and an `# example:` value. Also `autopkg default-config` |
 | [`docs/configuration.md`](docs/configuration.md) | reference for every option |
-| [`docs/examples.md`](docs/examples.md) + `examples/*.toml` | eight ready-made setups (web server, RHEL + kpatch, Ubuntu + Livepatch, database, fleet, custom live patch command, lockdown, first-day trial) and recipes |
+| [`docs/examples.md`](docs/examples.md) + `examples/*.toml` | nine ready-made setups (web server, RHEL + kpatch, Ubuntu + Livepatch, database, fleet, custom live patch command, lockdown, first-day trial) and recipes |
 | [`docs/operations.md`](docs/operations.md) | day-to-day use, "why did / didn't it ...", recovery, upgrading, removing |
 
 The test suite checks that the default file equals the built-in defaults, that every example loads, that every option is documented, and that every TOML snippet in the docs is valid.

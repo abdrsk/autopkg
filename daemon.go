@@ -71,6 +71,7 @@ func daemon(cfgPath string, initial *Config) error {
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	applyLogLevel(app.cfg)
+	app.noteBoot()
 	slog.Info("daemon started", "backend", app.be.Name(), "interval", app.cfg.Update.Interval, "config", cfgPath)
 
 	check := func() {
@@ -86,7 +87,8 @@ func daemon(cfgPath string, initial *Config) error {
 		}
 		due := !nextRun(app.cfg, st, started, now).After(now)
 		cameBack := st.RebootPending && st.RebootReason == reasonInProgress
-		kernelDue := st.RebootPending && (cameBack || now.Sub(lastKernelTry) >= kernelRetryEvery)
+		fullDue, _ := fullRebootDue(app.cfg, st, now)
+		kernelDue := (st.RebootPending || fullDue) && (cameBack || now.Sub(lastKernelTry) >= kernelRetryEvery)
 		if due && !updateAllowed(app.cfg, now) {
 			slog.Debug("update due but outside update.window / update.days")
 			due = false

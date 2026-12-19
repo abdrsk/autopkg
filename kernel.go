@@ -13,6 +13,30 @@ import (
 	"unicode"
 )
 
+// Variables so that tests can fake the machine.
+var (
+	kexecPaths = []string{"/usr/sbin/kexec", "/sbin/kexec", "/usr/bin/kexec"}
+	bootIDFn   = func() string {
+		b, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+		return strings.TrimSpace(string(b))
+	}
+	uptimeFn = func() time.Duration {
+		b, err := os.ReadFile("/proc/uptime")
+		if err != nil {
+			return 0
+		}
+		f := strings.Fields(string(b))
+		if len(f) == 0 {
+			return 0
+		}
+		secs, err := strconv.ParseFloat(f[0], 64)
+		if err != nil {
+			return 0
+		}
+		return time.Duration(secs * float64(time.Second))
+	}
+)
+
 // kernelRelease is a variable so tests can fake the running kernel.
 var kernelRelease = func() string {
 	b, err := os.ReadFile("/proc/sys/kernel/osrelease")
@@ -183,6 +207,43 @@ func (a *App) kernelReady(ctx context.Context, ver string) error {
 	return nil
 }
 
+// noteBoot notices a new boot (by boot_id) and keeps track of the last FULL
+// boot, i.e. one that went through firmware. A boot that follows a kexec we
+// triggered does not count; any other boot is assumed to be a full one.
+func (a *App) noteBoot() {
+	id := bootIDFn()
+	if id == "" {
+		return
+	}
+	if st, err := a.paths.loadState(); err == nil && st.BootID == id {
+		return
+	}
+	bootTime := time.Now().Add(-uptimeFn())
+	a.record(func(s *State) {
+		if s.BootID == id {
+			return
+		}
+		viaKexec := s.RestartMode == "kexec"
+		s.BootID, s.RestartMode = id, ""
+		if !viaKexec || s.LastFullBoot.IsZero() {
+			s.LastFullBoot = bootTime
+		}
+	})
+}
+
+// fullRebootDue reports whether kernel.full_reboot_every has elapsed.
+func fullRebootDue(cfg *Config, st *State, now time.Time) (bool, string) {
+	every := cfg.Kernel.FullRebootEvery
+	if every <= 0 || st == nil || st.LastFullBoot.IsZero() {
+		return false, ""
+	}
+	age := now.Sub(st.LastFullBoot)
+	if age < every {
+		return false, ""
+	}
+	return true, fmt.Sprintf("full reboot due: last one was %s ago (kernel.full_reboot_every=%s)", age.Round(time.Hour), every)
+}
+
 // setPending records a pending restart, notifying only when it changes.
 func (a *App) setPending(reason string) {
 	st, _ := a.paths.loadState()
@@ -201,6 +262,7 @@ func (a *App) clearPending() {
 // strategy chain, or records that a restart is pending until it is allowed.
 // blockReason, if set, vetoes any restart (live patching is still allowed).
 func (a *App) handleKernel(ctx context.Context, blockReason string) error {
+	a.noteBoot()
 	running := kernelRelease()
 	newest := newestKernel(a.paths.Boot, running)
 	stale := newest != "" && versionCompare(newest, running) > 0
@@ -209,12 +271,13 @@ func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 		slog.Warn("could not query reboot-required", "err", err)
 	}
 	prev, _ := a.paths.loadState()
+	fullDue, fullWhy := fullRebootDue(a.cfg, prev, time.Now())
 	already := prev != nil && prev.RebootPending // repeat visits while waiting are logged quietly
 	lvl := slog.LevelInfo
 	if already {
 		lvl = slog.LevelDebug
 	}
-	if !stale && !needReboot {
+	if !stale && !needReboot && !fullDue {
 		a.clearPending()
 		slog.Info("kernel up to date", "running", running)
 		return nil
@@ -223,8 +286,8 @@ func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 	now := time.Now()
 	staleSince := now
 	if stale {
-		if st, err := a.paths.loadState(); err == nil && !st.StaleSince.IsZero() {
-			staleSince = st.StaleSince
+		if prev != nil && !prev.StaleSince.IsZero() {
+			staleSince = prev.StaleSince
 		}
 		a.record(func(s *State) {
 			if s.StaleSince.IsZero() {
@@ -237,16 +300,26 @@ func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 
 	strategy := a.cfg.Kernel.Strategy
 	reason := "reboot required by installed updates"
-	if stale {
+	switch {
+	case stale:
 		reason = fmt.Sprintf("kernel %s installed, running %s", newest, running)
-	} else {
-		// glibc, systemd, microcode...: only a plain reboot helps.
-		if !a.cfg.Kernel.RebootIfRequired {
-			slog.Warn("reboot required by installed updates; reboot_if_required=false, leaving it to you")
-			a.setPending(reason)
-			return nil
-		}
+	case needReboot && !a.cfg.Kernel.RebootIfRequired && !fullDue:
+		slog.Warn("reboot required by installed updates; reboot_if_required=false, leaving it to you")
+		a.setPending(reason)
+		return nil
+	case !needReboot:
+		reason = fullWhy
+	}
+	if fullDue && stale {
+		reason += "; " + fullWhy
+	}
+	if !stale || fullDue {
+		// glibc/systemd/microcode, or the periodic full reboot: kexec and live
+		// patches do not help, only a plain reboot does (unless strategy is "none").
 		strategy = []string{"reboot"}
+		if contains(a.cfg.Kernel.Strategy, "none") {
+			strategy = []string{"none"}
+		}
 	}
 	slog.Log(ctx, lvl, "kernel action needed", "reason", reason, "strategy", strategy)
 
@@ -286,11 +359,13 @@ func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 				a.setPending(reason + " (" + why + ")")
 				return nil
 			}
+			readyFor := ""
 			if stale {
-				if err := a.kernelReady(ctx, newest); err != nil {
-					a.setPending(reason + " (not ready: " + err.Error() + ")")
-					return fmt.Errorf("refusing to restart into kernel %s: %w", newest, err)
-				}
+				readyFor = newest
+			}
+			if err := a.kernelReady(ctx, readyFor); err != nil {
+				a.setPending(reason + " (not ready: " + err.Error() + ")")
+				return fmt.Errorf("refusing to restart: %w", err)
 			}
 			if mode == "reboot" {
 				return a.doReboot(ctx, reason, nil, systemctlBin, "reboot")
@@ -314,7 +389,7 @@ func (a *App) tryKexec(ctx context.Context, ver, reason string) error {
 		return fmt.Errorf("no initramfs found for %s", ver)
 	}
 	kexec := ""
-	for _, p := range []string{"/usr/sbin/kexec", "/sbin/kexec", "/usr/bin/kexec"} {
+	for _, p := range kexecPaths {
 		if _, err := os.Stat(p); err == nil {
 			kexec = p
 			break
@@ -368,7 +443,13 @@ func (a *App) doReboot(ctx context.Context, reason string, undo func(), name str
 	if !a.sleep(a.cfg.Kernel.RebootDelay) {
 		return abort(fmt.Errorf("stopped while waiting to restart"))
 	}
-	a.record(func(s *State) { s.LastReboot, s.RebootPending, s.RebootReason = time.Now(), true, reasonInProgress })
+	mode := "reboot"
+	if len(args) > 0 && args[0] == "kexec" {
+		mode = "kexec"
+	}
+	a.record(func(s *State) {
+		s.LastReboot, s.RebootPending, s.RebootReason, s.RestartMode = time.Now(), true, reasonInProgress, mode
+	})
 	a.notify("reboot", "restarting now: "+reason)
 	_ = a.run.Run(ctx, nil, "/usr/bin/sync")
 	if err := a.run.Run(ctx, nil, name, args...); err != nil {

@@ -1,5 +1,11 @@
 # autopkg 0.3.0
 
+> [!CAUTION]
+> This app was made by claude, i didnt read the code. It does work tho i guess.
+
+> [!NOTE]
+> No money or goods were given to big tech while devoloping this project (i used the free version of claude)
+
 A Go wrapper around **apt** and **dnf** that keeps a server patched without anyone touching the package manager. Single static binary, standard library only.
 
 - Scheduled updates on the system clock (interval, anchor time, window, weekdays, jitter), pausable

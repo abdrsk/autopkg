@@ -1,4 +1,4 @@
-# autopkg 0.3.0
+# autopkg 0.4.0
 
 > [!CAUTION]
 > This app was made by claude, i didnt read the code. It does work tho i guess.
@@ -9,7 +9,7 @@
 A Go wrapper around **apt** and **dnf** that keeps a server patched without anyone touching the package manager. Single static binary, standard library only.
 
 - Scheduled updates on the system clock (interval, anchor time, window, weekdays, jitter), pausable
-- Blocks manual `apt` / `apt-get` / `dnf` / `yum` with a PATH shim; read-only calls pass through
+- Blocks manual `apt` / `apt-get` / `dnf` / `yum` with a PATH shim; read-only calls pass through. Or, with `shim.mode = "now"`, lets `sudo apt install foo` work **through autopkg**: it waits for any running update, runs the safety checks, refreshes the lists, installs, and tidies up, so it can never collide with background work
 - Task queue (install / remove / purge) applied during each update; also drivable by hand
 - Restarts services that run outdated libraries (blacklist / include list), verifies they come back
 - Kernel: **live patch (from the distro repos, a vendor client, or your own command) → kexec → reboot**, with window, delay, loop guard; optional **periodic full reboot** (`kernel.full_reboot_every`) so kexec doesn't skip firmware forever
@@ -18,7 +18,7 @@ A Go wrapper around **apt** and **dnf** that keeps a server patched without anyo
 ## Install
 
 ```sh
-unzip autopkg-0.3.0.zip && cd autopkg
+unzip autopkg-0.4.0.zip && cd autopkg
 sudo ./install.sh --disable-competitors      # add --enable to start the service immediately
 sudo $EDITOR /etc/autopkg/config.toml        # a fully documented default config is installed
 autopkg check-config
@@ -33,7 +33,7 @@ sudo systemctl enable --now autopkg
 |---|---|
 | `/etc/autopkg/config.toml` | the documented **default config**: every option with its default and an `# example:` value. Also `autopkg default-config` |
 | [`docs/configuration.md`](docs/configuration.md) | reference for every option |
-| [`docs/examples.md`](docs/examples.md) + `examples/*.toml` | nine ready-made setups (web server, RHEL + kpatch, Ubuntu + Livepatch, database, fleet, custom live patch command, lockdown, first-day trial) and recipes |
+| [`docs/examples.md`](docs/examples.md) + `examples/*.toml` | ten ready-made setups (web server, RHEL + kpatch, Ubuntu + Livepatch, database, fleet, custom live patch command, lockdown, first-day trial) and recipes |
 | [`docs/operations.md`](docs/operations.md) | day-to-day use, "why did / didn't it ...", recovery, upgrading, removing |
 
 The test suite checks that the default file equals the built-in defaults, that every example loads, that every option is documented, and that every TOML snippet in the docs is valid.
@@ -96,10 +96,10 @@ A live patch fixes the *running* kernel for the CVEs the vendor patched; it does
 
 ## The shim, and its limits
 
-`install.sh` symlinks `/usr/local/bin/{apt,apt-get,dnf,yum}` to `autopkg`. Anything it can't positively identify as read-only is refused; a broken config still blocks. **Advisory only**:
+`install.sh` symlinks `/usr/local/bin/{apt,apt-get,dnf,yum}` to `autopkg`. Read-only calls pass through. For `install`/`remove`/`purge`/`erase`, `shim.mode` decides: `block` (default: refuse and explain), `queue` (becomes a task for the next cycle) or `now` (done immediately, through autopkg: lock wait, preflight, refresh, install, drop redundant tasks, restart stale services; plain package names only, no silently ignored options; `shim.then_update` adds a full update without the kernel step). Everything else, and anything it can't positively identify, is refused; a broken config still blocks. See `docs/configuration.md`. **Advisory only**:
 - `/usr/bin/apt-get` by absolute path, Ansible's apt/dnf modules, `dpkg -i`, `rpm -i`, `pip` all bypass it.
 - RHEL/Fedora `sudo` uses `secure_path` without `/usr/local/bin`, so `sudo dnf …` bypasses it. Fix: `Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"` in a sudoers drop-in. `autopkg doctor` warns about this.
-- Scripts calling `apt-get install` will fail unless you set `shim.auto_queue = true` or use `autopkg raw`.
+- Scripts calling `apt-get install` will fail in `block` mode; use `shim.mode = "queue"` or `"now"`, or `autopkg raw`.
 - Disable the distro's updaters (`install.sh --disable-competitors`); `doctor` reports any still enabled.
 
 ## Honest caveats
@@ -111,7 +111,7 @@ A live patch fixes the *running* kernel for the CVEs the vendor patched; it does
 
 ## Testing status
 
-`make test` (about 50 tests, also run under `-race`): config/TOML, scheduling and jitter, windows, kernel version and flavor logic, plan parsing (apt, dnf4, dnf5 samples), kpatch naming and `kpatch list` parsing, shim classification, task lifecycle and policy, limits, hooks, health vetoes, service restart verification, every kernel gate, live-patch chain and max-age, notification dedup, locking.
+`make test` (about 60 tests, also run under `-race`): config/TOML, scheduling and jitter, windows, kernel version and flavor logic, plan parsing (apt, dnf4, dnf5 samples), kpatch naming and `kpatch list` parsing, shim classification, task lifecycle and policy, limits, hooks, health vetoes, service restart verification, every kernel gate, live-patch chain and max-age, notification dedup, locking.
 End to end on Ubuntu 24.04 (apt): queueing, real `install --now`, real upgrade simulation (50 packages parsed), dry-run cycle, doctor, pause/resume, shim, lock contention, daemon start/stop.
 **Not exercised on a real machine:** the dnf backend, `kpatch`/`kcarectl`/`canonical-livepatch` runs, a real kexec/reboot, `needrestart` / `dnf needs-restarting` on live output, the example hooks. Try these in a VM first.
 

@@ -1,0 +1,31 @@
+# One config for many identical machines, pushed by your config management.
+# Jitter and a window stop the whole fleet updating (and restarting) at once;
+# failures arrive in one chat channel.
+
+[update]
+interval = "24h"
+jitter = "2h"               # each machine picks its own random delay up to 2h
+window = "01:00-06:00"
+retry_interval = "2h"
+
+[safety]
+max_removals = 10
+
+[kernel]
+strategy = ["livepatch", "kexec", "reboot"]
+reboot_window = "02:00-06:00"
+reboot_delay = "5m"
+min_reboot_interval = "12h"
+
+[health]
+commands = ["/usr/local/bin/healthcheck --quick"]
+retries = 6
+interval = "20s"
+
+[notify]
+on = ["failure", "reboot"]
+webhook_url = "https://chat.example.org/hooks/fleet"
+
+[shim]
+message = "Patching is automatic here. Need a package? autopkg install <name>  (policy: wiki/patching)"
+auto_queue = true           # `apt install foo` becomes a queued task

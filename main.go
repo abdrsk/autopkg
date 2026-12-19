@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const version = "0.2.0"
+const version = "0.2.1"
 
 const usage = `autopkg - scheduled, locked, auto-updating wrapper around apt and dnf
 
@@ -136,6 +136,10 @@ func run(argv []string) int {
 
 	if cmd == "version" {
 		fmt.Println("autopkg", version)
+		return 0
+	}
+	if cmd == "default-config" {
+		fmt.Print(defaultConfigText)
 		return 0
 	}
 	cfg, err := loadConfig(*cfgPath)

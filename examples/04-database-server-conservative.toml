@@ -1,0 +1,34 @@
+# A database host where a surprise restart is worse than a late patch.
+# Patches on Tuesday/Wednesday nights, never restarts the database or the
+# machine by itself, snapshots first, and tells you when a restart is waiting.
+
+[update]
+interval = "7d"
+days = ["tue", "wed"]
+window = "01:00-04:00"
+hold = ["postgresql-16", "postgresql-16-postgis-3"]   # major components move only by hand
+
+[safety]
+max_removals = 5            # a database host should never lose many packages
+max_upgrades = 150
+
+[hooks]
+pre_update = "/usr/local/lib/autopkg/hooks/snapshot.sh create 3"
+pre_reboot = "/usr/local/sbin/db-ready-for-restart"   # exit non-zero = "not now"
+
+[services]
+blacklist = ["postgresql*", "pgbouncer.service", "dbus.service", "dbus-broker.service", "systemd-*", "user@*", "getty@*"]
+
+[health]
+services = ["postgresql"]
+commands = ["/usr/bin/pg_isready -q"]
+retries = 5
+interval = "15s"
+
+[kernel]
+strategy = ["livepatch", "none"]   # patch live if possible, otherwise only flag it
+defer_if_logged_in = true
+
+[notify]
+on = ["failure", "reboot", "pending"]   # "pending" = a restart is waiting for you
+command = "/usr/local/lib/autopkg/hooks/notify-mail.sh"

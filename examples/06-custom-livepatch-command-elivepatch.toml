@@ -1,0 +1,16 @@
+# Live patches from your own source, e.g. an elivepatch client or an internal
+# build service. autopkg runs the command; a zero exit status counts as "the
+# running kernel is patched".
+#
+# The command is split on whitespace and run without a shell, so use an absolute
+# path and put anything complicated in a wrapper script. Check your client's own
+# documentation for its arguments: autopkg does not know them.
+
+[kernel]
+strategy = ["livepatch", "reboot"]
+reboot_window = "03:00-05:00"
+
+[kernel.livepatch]
+sources = ["repo", "command"]     # try the distro's patches first, then your command
+command = "/usr/local/bin/elivepatch-wrapper.sh"
+max_age = "45d"

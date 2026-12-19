@@ -1,0 +1,16 @@
+# Ubuntu LTS with Canonical Livepatch (or KernelCare: the client is detected).
+# Debian/Ubuntu repos carry no live patches, so the "repo" source is left out.
+#
+# Needs: canonical-livepatch enabled (`sudo pro attach <token>`) or kcarectl.
+
+[update]
+interval = "12h"
+window = "00:00-06:00"      # cycles only START at night
+
+[kernel]
+strategy = ["livepatch", "reboot"]
+reboot_window = "03:00-05:00"
+
+[kernel.livepatch]
+sources = ["vendor"]
+max_age = "60d"

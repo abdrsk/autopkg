@@ -156,7 +156,10 @@ func loadConfig(p string) (*Config, error) {
 	return cfg, nil
 }
 
-type decoder struct{ errs []string }
+type decoder struct {
+	errs  []string
+	known []string // every "section.key" the decoder looked for (used by tests to keep docs complete)
+}
 
 func (d *decoder) errf(f string, a ...any) { d.errs = append(d.errs, fmt.Sprintf(f, a...)) }
 
@@ -183,6 +186,7 @@ func (d *decoder) take(t map[string]any, key string) (any, bool) {
 }
 
 func (d *decoder) str(t map[string]any, tbl, key string, dst *string) {
+	d.known = append(d.known, tbl+"."+key)
 	if v, ok := d.take(t, key); ok {
 		if s, ok := v.(string); ok {
 			*dst = s
@@ -193,6 +197,7 @@ func (d *decoder) str(t map[string]any, tbl, key string, dst *string) {
 }
 
 func (d *decoder) boolean(t map[string]any, tbl, key string, dst *bool) {
+	d.known = append(d.known, tbl+"."+key)
 	if v, ok := d.take(t, key); ok {
 		if b, ok := v.(bool); ok {
 			*dst = b
@@ -203,6 +208,7 @@ func (d *decoder) boolean(t map[string]any, tbl, key string, dst *bool) {
 }
 
 func (d *decoder) integer(t map[string]any, tbl, key string, dst *int) {
+	d.known = append(d.known, tbl+"."+key)
 	if v, ok := d.take(t, key); ok {
 		if n, ok := v.(int64); ok {
 			*dst = int(n)
@@ -213,6 +219,7 @@ func (d *decoder) integer(t map[string]any, tbl, key string, dst *int) {
 }
 
 func (d *decoder) strs(t map[string]any, tbl, key string, dst *[]string) {
+	d.known = append(d.known, tbl+"."+key)
 	if v, ok := d.take(t, key); ok {
 		arr, ok := v.([]any)
 		if !ok {
@@ -228,11 +235,15 @@ func (d *decoder) strs(t map[string]any, tbl, key string, dst *[]string) {
 			}
 			out = append(out, s)
 		}
+		if len(out) == 0 {
+			out = nil // "[]" and "unset" mean the same once the default list was replaced
+		}
 		*dst = out
 	}
 }
 
 func (d *decoder) dur(t map[string]any, tbl, key string, dst *time.Duration) {
+	d.known = append(d.known, tbl+"."+key)
 	v, ok := d.take(t, key)
 	if !ok {
 		return
@@ -267,6 +278,17 @@ func (d *decoder) leftovers(tbl string, t map[string]any) {
 
 func decodeConfig(c *Config, doc map[string]any) error {
 	d := &decoder{}
+	d.decode(c, doc)
+	if len(d.errs) == 0 {
+		d.errs = append(d.errs, c.validate()...)
+	}
+	if len(d.errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(d.errs, "; "))
+	}
+	return nil
+}
+
+func (d *decoder) decode(c *Config, doc map[string]any) {
 
 	g := d.table(doc, "general")
 	d.str(g, "general", "backend", &c.General.Backend)
@@ -363,14 +385,13 @@ func decodeConfig(c *Config, doc map[string]any) error {
 	d.leftovers("shim", sh)
 
 	d.leftovers("", doc)
+}
 
-	if len(d.errs) == 0 {
-		d.errs = append(d.errs, c.validate()...)
-	}
-	if len(d.errs) > 0 {
-		return fmt.Errorf("%s", strings.Join(d.errs, "; "))
-	}
-	return nil
+// configKeys lists every option the config file understands, as "section.key".
+func configKeys() []string {
+	d := &decoder{}
+	d.decode(defaultConfig(), map[string]any{})
+	return d.known
 }
 
 func (c *Config) validate() []string {

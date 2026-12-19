@@ -1,0 +1,137 @@
+# /etc/autopkg/config.toml  -- autopkg default configuration
+#
+# This file lists EVERY option with its built-in default, so leaving it untouched
+# changes nothing. Lines starting with "# example:" show other useful values.
+# Full reference: docs/configuration.md      Ready-made setups: examples/*.toml
+#
+# Rules
+#   * Every key is optional. Unknown keys and invalid values are errors
+#     (a typo in a security tool should be loud).
+#   * Arrays REPLACE the default list; they do not extend it.
+#   * Durations: "90s" "30m" "24h" "7d" "2w".   Times: "HH:MM", 24h, local time.
+#   * Command lines (hooks, health checks, notify, live patch command) need an
+#     ABSOLUTE path, are split on whitespace, and run WITHOUT a shell.
+#     For anything fancy, point at a script.
+#
+# After editing:  autopkg check-config     then     systemctl reload autopkg
+
+# --------------------------------------------------------------------------
+[general]
+backend = "auto"            # auto | apt | dnf   (auto: dnf if present, else apt)
+log_level = "info"          # debug | info | warn | error
+
+# --------------------------------------------------------------------------
+# WHEN and WHAT to update
+[update]
+interval = "24h"            # time between cycles.        example: "6h"   "7d"
+run_at = ""                 # anchor to a time of day.    example: "03:30"  (needs interval >= 24h)
+jitter = "0s"               # random extra delay per cycle, spreads a fleet.   example: "30m"
+window = ""                 # scheduled cycles only START inside this window.  example: "01:00-05:00"
+days = []                   # ... and only on these days.   example: ["tue", "wed", "thu"]
+retry_interval = "1h"       # after a failed cycle, try again after this long
+hold = []                   # never auto-upgrade these.     example: ["postgresql-16", "kernel-rt"]
+                            #   apt: apt-mark hold / unhold (autopkg manages only the ones it set)
+                            #   dnf: --exclude=
+autoremove = false          # run autoremove after the upgrade
+clean_cache = false         # free the package download cache after the upgrade
+security_only = false       # dnf only: --security. Ignored (with a warning) on apt
+refresh_timeout = "20m"     # kills a hung `apt-get update` / `dnf makecache`
+upgrade_timeout = "0s"      # 0 = none. Killing dpkg/rpm mid-run is risky, so it is off
+
+# --------------------------------------------------------------------------
+# The task queue (`autopkg install|remove|purge PKG...`), applied during each cycle
+[tasks]
+max_attempts = 3            # a task that fails this often is parked as FAILED (autopkg tasks retry)
+# Packages tasks may never remove (globs on the package name; ":arch" is ignored):
+protected = [
+  "sudo", "openssh-server", "openssh-clients", "openssh", "systemd", "systemd-*", "dpkg", "apt", "apt-get",
+  "dnf", "yum", "rpm", "libc6", "glibc", "bash", "coreutils", "util-linux", "login",
+  "kernel", "kernel-core*", "kernel-modules*", "linux-image-*", "linux-base", "grub*", "shim*",
+]
+allow = []                  # if non-empty, ONLY these globs may be installed by tasks.  example: ["htop", "nginx*"]
+deny = []                   # these globs may never be installed by tasks.               example: ["telnet*", "rsh-*"]
+
+# --------------------------------------------------------------------------
+# Fail-safes checked BEFORE and DURING an update
+[safety]
+min_free_var_mb = 500       # refuse to start if /var has less free space (0 = don't check)
+min_free_boot_mb = 100      # ... or /boot (new kernels fill it up)
+max_removals = 25           # abort if the upgrade would REMOVE more packages than this (0 = off)
+max_upgrades = 0            # abort if it would upgrade more than this (0 = off)
+auto_repair = true          # apt: run `dpkg --configure -a` if an earlier run was interrupted
+abort_on_hook_failure = true  # a failing pre_update / pre_reboot hook stops the operation
+
+# --------------------------------------------------------------------------
+# Hooks: absolute path + arguments. They receive AUTOPKG_PHASE and AUTOPKG_BACKEND
+# (post_update also AUTOPKG_RESULT=ok|failed).
+[hooks]
+pre_update = ""             # example: "/usr/local/lib/autopkg/hooks/snapshot.sh create 3"
+post_update = ""            # never blocks anything
+pre_reboot = ""             # last chance to veto a restart (non-zero exit = no restart)
+timeout = "10m"
+
+# --------------------------------------------------------------------------
+# Services that still run outdated libraries after the upgrade
+[services]
+restart = true
+# Never restarted automatically (globs; ".service" optional):
+blacklist = [
+  "dbus.service", "dbus-broker.service", "systemd-*", "user@*", "getty@*",
+  "display-manager.service", "gdm.service", "sddm.service", "lightdm.service",
+  # example additions: "docker.service", "postgresql*", "mariadb.service"
+]
+include = []                # if non-empty, ONLY these units are restarted.   example: ["nginx", "php*-fpm"]
+verify = true               # a unit that was running must be active again (one retry), else the cycle fails
+verify_timeout = "30s"
+restart_pause = "0s"        # wait between units
+
+# --------------------------------------------------------------------------
+# Health checks run after the service restarts (and again after a restart of the machine).
+# A failure fails the cycle and, with abort_reboot_on_failure, VETOES any restart.
+[health]
+services = []               # must be active.   example: ["nginx", "postgresql"]
+commands = []               # must exit 0.      example: ["/usr/bin/curl -fsS -o /dev/null http://127.0.0.1/health"]
+retries = 3
+interval = "10s"            # pause between retries
+abort_reboot_on_failure = true
+
+# --------------------------------------------------------------------------
+# Getting onto the new kernel
+[kernel]
+# Modes, tried in order until one succeeds:
+#   livepatch  fix the RUNNING kernel without a restart (see [kernel.livepatch])
+#   kexec      load the new kernel and jump into it (needs kexec-tools; skips firmware)
+#   reboot     normal reboot
+#   none       never act; "restart pending" shows up in `autopkg status`
+strategy = ["livepatch", "kexec", "reboot"]    # example: ["none"]   or   ["reboot"]
+reboot_window = ""          # kexec/reboot only start inside this window.   example: "03:00-05:00"
+reboot_delay = "1m"         # `wall` warning, then wait this long before restarting
+min_reboot_interval = "6h"  # loop guard: no second restart sooner than this
+reboot_if_required = true   # also reboot when updates need it but the kernel did not change (glibc, ...)
+defer_if_logged_in = false  # hold a restart back while anyone is logged in
+
+[kernel.livepatch]
+# Where live patches come from, tried in order:
+#   repo     RHEL family: installs kpatch + kpatch-patch-<running kernel> from your dnf
+#            repositories, enables kpatch.service, verifies with `kpatch list`.
+#            Debian/Ubuntu have no live patches in their repos: skipped on apt.
+#   vendor   `kcarectl --update` (KernelCare) or `canonical-livepatch refresh`, whichever is installed
+#   command  the command below (e.g. an elivepatch client call)
+sources = ["repo", "vendor"]    # example: ["repo", "command"]
+command = ""                # only used by source "command".  example: "/usr/local/bin/elivepatch-client --apply"
+max_age = "0s"              # 0 = rely on live patches for good.  example: "30d" = restart for real after 30 days
+
+# --------------------------------------------------------------------------
+# Tell somebody. Identical repeated failures are reported once, not every retry.
+[notify]
+on = ["failure", "reboot"]  # events: failure | success | reboot | pending
+command = ""                # gets AUTOPKG_EVENT, AUTOPKG_MESSAGE, AUTOPKG_HOST.  example: "/usr/local/lib/autopkg/hooks/notify-mail.sh"
+webhook_url = ""            # POSTs {"event","host","message","time"} as JSON.    example: "https://chat.example.org/hooks/abc"
+
+# --------------------------------------------------------------------------
+# The /usr/local/bin/{apt,apt-get,dnf,yum} shim
+[shim]
+allow_readonly = true       # let `apt search`, `dnf info`, `apt -s install`, ... through
+auto_queue = false          # turn `apt install foo` into a queued task instead of an error
+allow_raw = true            # allow `autopkg raw apt-get ...` (a logged escape hatch)
+message = ""                # extra line shown when a call is blocked.   example: "Patching policy: see wiki/patching"

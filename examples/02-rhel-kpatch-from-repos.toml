@@ -1,0 +1,27 @@
+# RHEL / Rocky / Alma: security errata only, live patches straight from the
+# distribution's repositories (kpatch-patch-<kernel>), so the kernel is patched
+# without restarting. A real restart still happens after 30 days.
+#
+# Needs: a RHEL-family system whose repos carry kpatch-patch packages for the
+# running kernel (RHEL with a subscription, or the vendor's live-patch repo).
+
+[general]
+backend = "dnf"
+
+[update]
+interval = "24h"
+security_only = true        # dnf upgrade --security
+jitter = "20m"
+
+[kernel]
+strategy = ["livepatch", "kexec", "reboot"]
+reboot_window = "02:00-05:00"
+reboot_if_required = true   # glibc/systemd updates still need a plain reboot
+
+[kernel.livepatch]
+sources = ["repo"]          # only distro-repo patches; no third-party client
+max_age = "30d"             # after 30 days on a stale image, restart for real
+
+[notify]
+on = ["failure", "reboot"]
+webhook_url = "https://chat.example.org/hooks/ops"

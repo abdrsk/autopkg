@@ -1,0 +1,23 @@
+# First day on a new machine: do everything except restart it, shout loudly,
+# and keep a close eye on what happens. Use together with:
+#   autopkg -dry-run update        (shows every command, changes nothing)
+#   autopkg doctor
+# then relax the settings once you trust it.
+
+[general]
+log_level = "debug"
+
+[update]
+interval = "24h"
+retry_interval = "30m"
+
+[safety]
+max_removals = 3
+max_upgrades = 50
+
+[kernel]
+strategy = ["none"]          # never restart; only report "restart pending"
+
+[notify]
+on = ["failure", "success", "reboot", "pending"]   # every event while you are watching
+command = "/usr/local/lib/autopkg/hooks/notify-mail.sh"

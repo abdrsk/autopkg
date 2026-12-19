@@ -1,0 +1,74 @@
+# Operating autopkg
+
+## Where things are
+
+| what | where |
+|---|---|
+| config | `/etc/autopkg/config.toml` (`autopkg default-config` prints the documented defaults) |
+| state (queue, history, pause, restart bookkeeping) | `/var/lib/autopkg/state.json` (mode 0600) |
+| lock | `/run/autopkg.lock` (one package operation at a time: daemon, `update`, `install --now`, `raw`) |
+| daemon log | `journalctl -u autopkg` |
+| audit trail (blocked calls, raw calls, `--now`, pause) | `journalctl -t autopkg` |
+| binary / shims | `/usr/local/sbin/autopkg`; `/usr/local/bin/{apt,apt-get,dnf,yum}` are symlinks to it |
+| hook examples | `/usr/local/lib/autopkg/hooks/` |
+
+Exit codes: `0` success, `1` error, `2` usage.
+
+## Day to day
+
+```sh
+autopkg status            # last/next run, running vs newest kernel, pending restart, queue
+autopkg status -json      # same, for monitoring
+autopkg history           # recent cycles with outcome and error
+autopkg doctor            # what weakens this setup
+autopkg install htop      # queue; runs at the next cycle (or: autopkg update)
+autopkg tasks             # the queue; FAILED entries show the last error
+autopkg pause 3d          # change freeze: no scheduled cycles, no automatic restarts
+autopkg resume
+```
+
+`autopkg -dry-run <command>` works for every command that does something and logs what it would run.
+
+## "Why did / didn't it ...?"
+
+| question | look at |
+|---|---|
+| ... run last night? | `autopkg status` (next run), `update.window` / `update.days` (a due cycle outside them waits), `autopkg status` shows `PAUSED`, `journalctl -u autopkg` |
+| ... not restart the machine? | `autopkg status` shows `restart: PENDING (<reason>)`. Reasons: outside `reboot_window`, paused, health check failed, users logged in, new kernel not ready (no initramfs), restart loop guard, `strategy = ["none"]`, `reboot_if_required = false`, `pre_reboot` hook said no |
+| ... restart the machine at all? | `journalctl -u autopkg -t autopkg`; the `wall` message; notification `reboot` |
+| ... refuse an upgrade? | `autopkg history`: `max_removals` / `max_upgrades`, free space, hook failure, `dpkg` not clean |
+| ... not install my package? | `autopkg tasks`: parked as FAILED, or refused by `tasks.allow` / `tasks.deny` |
+| ... not restart service X? | blacklist, `services.include`, or it was not running (`try-restart`) |
+| ... the shim let a command through? | read-only commands are allowed (`shim.allow_readonly`); absolute paths and `sudo` on RHEL bypass it (see README) |
+
+## Problems and fixes
+
+**A cycle failed.** `autopkg history` shows the error. Fix the cause, then `autopkg update` (or wait for the retry, `update.retry_interval`). An identical failure is reported once; a different one is reported again.
+
+**"another autopkg operation is running".** Something holds the lock: a cycle in progress (`journalctl -u autopkg -f`) or a manual command. Locks vanish if the process dies, so a stale lock does not happen.
+
+**apt/dpkg is half configured.** With `safety.auto_repair = true` the next cycle runs `dpkg --configure -a` itself. To do it by hand: `autopkg raw apt-get -f install`, or `dpkg --configure -a`.
+
+**Disk full.** The cycle refuses to start below `safety.min_free_var_mb` / `min_free_boot_mb`. Free space (old kernels: `autopkg raw apt-get autoremove`; or set `update.autoremove = true` and `update.clean_cache = true`).
+
+**A task is FAILED.** `autopkg tasks` shows why. Fix, then `autopkg tasks retry`, or `autopkg tasks cancel ID`.
+
+**The machine did not come back on the new kernel.** autopkg will not restart again within `kernel.min_reboot_interval` (the loop guard) and says so. Check the bootloader default entry; then `autopkg kernel`.
+
+**A restart is pending and I want it now.** `autopkg kernel` (still obeys window / pause / checks). To ignore the window, reboot yourself: `systemctl reboot`. autopkg notices at the next tick.
+
+**I need to run apt/dnf directly.** `autopkg raw apt-get <args>` / `autopkg raw dnf <args>`: same tool, under the lock, logged. If `shim.allow_raw = false`, use the absolute path (`/usr/bin/apt-get`) knowing it is unlocked and unlogged.
+
+**Rolling back an update.** autopkg does not roll back by itself. Use the snapshot your `pre_update` hook made, or `dnf history undo <id>` / reinstall the previous package versions. This is why `[hooks] pre_update` with a snapshot is recommended.
+
+## Upgrading autopkg itself
+
+Unzip the new release and run `sudo ./install.sh` again. The binary, unit file and shims are replaced; **your `/etc/autopkg/config.toml` and `/var/lib/autopkg` are kept**. Then `autopkg check-config && systemctl restart autopkg`. New releases add options with the old behaviour as default, so an existing config keeps working; `autopkg default-config` shows everything that exists.
+
+## Removing it
+
+`sudo ./uninstall.sh` removes the service, binary and shims, and keeps config and state. Re-enable your distro's own updater if you want one (`unattended-upgrades`, `dnf-automatic`).
+
+## Environment variables (testing)
+
+`AUTOPKG_CONFIG`, `AUTOPKG_STATE_DIR`, `AUTOPKG_RUN_LOCK`, `AUTOPKG_BOOT_DIR`, `AUTOPKG_VAR_DIR` override the paths above. They exist for tests; do not set them in production (the shim honours `AUTOPKG_CONFIG` too, and the shim is advisory anyway).

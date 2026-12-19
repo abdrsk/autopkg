@@ -1,4 +1,4 @@
-# autopkg 0.2
+# autopkg 0.2.1
 
 A Go wrapper around **apt** and **dnf** that keeps a server patched without anyone touching the package manager. Single static binary, standard library only.
 
@@ -12,14 +12,25 @@ A Go wrapper around **apt** and **dnf** that keeps a server patched without anyo
 ## Install
 
 ```sh
-unzip autopkg-0.2.0.zip && cd autopkg
+unzip autopkg-0.2.1.zip && cd autopkg
 sudo ./install.sh --disable-competitors      # add --enable to start the service immediately
-sudo $EDITOR /etc/autopkg/config.toml        # packaging/config.example.toml documents every option
+sudo $EDITOR /etc/autopkg/config.toml        # a fully documented default config is installed
 autopkg check-config
 autopkg doctor                               # what weakens this setup on this host
 sudo autopkg -dry-run update                 # every command a cycle would run
 sudo systemctl enable --now autopkg
 ```
+
+## Documentation
+
+| | |
+|---|---|
+| `/etc/autopkg/config.toml` | the documented **default config**: every option with its default and an `# example:` value. Also `autopkg default-config` |
+| [`docs/configuration.md`](docs/configuration.md) | reference for every option |
+| [`docs/examples.md`](docs/examples.md) + `examples/*.toml` | eight ready-made setups (web server, RHEL + kpatch, Ubuntu + Livepatch, database, fleet, custom live patch command, lockdown, first-day trial) and recipes |
+| [`docs/operations.md`](docs/operations.md) | day-to-day use, "why did / didn't it ...", recovery, upgrading, removing |
+
+The test suite checks that the default file equals the built-in defaults, that every example loads, that every option is documented, and that every TOML snippet in the docs is valid.
 
 Prebuilt binaries for linux/amd64 and linux/arm64 are in `dist/`; or `make dist` (Go 1.21+).
 Recommended packages: `needrestart` (Debian/Ubuntu), `dnf-plugins-core` (dnf4), `kexec-tools` (kexec strategy).
@@ -37,6 +48,7 @@ Recommended packages: `needrestart` (Debian/Ubuntu), `dnf-plugins-core` (dnf4), 
 | `autopkg pause [12h\|3d\|forever]` / `resume` | stop scheduled updates **and** automatic restarts (manual `update` still works) |
 | `autopkg doctor` | competing updaters, missing tools, shim coverage, space, Secure Boot, … |
 | `autopkg check-config` | strict validation; unknown keys are errors |
+| `autopkg default-config` | print the documented default config |
 | `autopkg raw TOOL ARGS…` | logged, locked escape hatch to the real tool |
 | `-dry-run` | global flag (before or after the command): log commands, change nothing |
 
@@ -93,7 +105,7 @@ A live patch fixes the *running* kernel for the CVEs the vendor patched; it does
 
 ## Testing status
 
-`make test` (about 45 unit tests, also run under `-race`): config/TOML, scheduling and jitter, windows, kernel version and flavor logic, plan parsing (apt, dnf4, dnf5 samples), kpatch naming and `kpatch list` parsing, shim classification, task lifecycle and policy, limits, hooks, health vetoes, service restart verification, every kernel gate, live-patch chain and max-age, notification dedup, locking.
+`make test` (about 50 tests, also run under `-race`): config/TOML, scheduling and jitter, windows, kernel version and flavor logic, plan parsing (apt, dnf4, dnf5 samples), kpatch naming and `kpatch list` parsing, shim classification, task lifecycle and policy, limits, hooks, health vetoes, service restart verification, every kernel gate, live-patch chain and max-age, notification dedup, locking.
 End to end on Ubuntu 24.04 (apt): queueing, real `install --now`, real upgrade simulation (50 packages parsed), dry-run cycle, doctor, pause/resume, shim, lock contention, daemon start/stop.
 **Not exercised on a real machine:** the dnf backend, `kpatch`/`kcarectl`/`canonical-livepatch` runs, a real kexec/reboot, `needrestart` / `dnf needs-restarting` on live output, the example hooks. Try these in a VM first.
 
@@ -107,5 +119,7 @@ safety.go                     preflight, task policy, hooks, notify, health
 shim.go doctor.go             the blocking shim, host checks
 config.go toml.go             config + minimal TOML parser
 state.go lock.go runner.go    persisted state, flock, command runner
-packaging/                    install/uninstall, systemd unit, example config, example hooks
+install.sh uninstall.sh       installer (binary, config, shims, docs) and remover
+packaging/                    systemd unit, default config, example hooks
+examples/ docs/               example configs; configuration, examples, operations guides
 ```

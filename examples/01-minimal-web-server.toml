@@ -1,0 +1,20 @@
+# Small web server (Debian/Ubuntu or RHEL). Patches every night, restarts what
+# needs it, restarts the machine only in a quiet window, tells you by mail.
+#
+# Needs: needrestart (apt) or dnf-plugins-core (dnf); a working `mail`.
+
+[update]
+interval = "24h"
+run_at = "03:30"            # every night at 03:30
+
+[kernel]
+strategy = ["kexec", "reboot"]   # no live patching on this box
+reboot_window = "03:00-05:00"
+
+[health]
+services = ["nginx"]
+commands = ["/usr/bin/curl -fsS -o /dev/null http://127.0.0.1/"]
+
+[notify]
+on = ["failure", "reboot", "pending"]
+command = "/usr/local/lib/autopkg/hooks/notify-mail.sh"

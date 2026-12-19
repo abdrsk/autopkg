@@ -1,0 +1,20 @@
+# A locked-down appliance: tasks can only install a short allowlist, nothing can
+# be removed that matters, and the only way around the shim is audited.
+
+[tasks]
+allow = ["htop", "tcpdump", "strace", "vim-tiny"]
+protected = ["*"]            # tasks may not remove anything at all
+
+[shim]
+allow_readonly = true
+auto_queue = false
+allow_raw = false            # no escape hatch: change the config to change policy
+message = "This host is managed. Request changes through the ticket system."
+
+[services]
+include = ["nginx", "sshd", "chrony"]    # restart only these automatically
+
+[update]
+interval = "24h"
+autoremove = true
+clean_cache = true

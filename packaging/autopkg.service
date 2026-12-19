@@ -6,6 +6,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+ExecStartPre=/usr/local/sbin/autopkg check-config
 ExecStart=/usr/local/sbin/autopkg daemon
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

@@ -33,6 +33,8 @@ install -d -m 0755 /etc/autopkg
 install -D -m 0644 "$here/packaging/autopkg.service" /etc/systemd/system/autopkg.service
 install -D -m 0644 "$here/README.md" /usr/local/share/doc/autopkg/README.md
 install -d -m 0700 /var/lib/autopkg
+install -d -m 0755 /usr/local/lib/autopkg/hooks
+install -m 0755 "$here"/packaging/hooks/*.sh /usr/local/lib/autopkg/hooks/
 
 # The shim: /usr/local/bin/{apt,apt-get,dnf,yum} -> autopkg. Never overwrite a real file.
 for t in apt apt-get dnf yum; do
@@ -59,6 +61,7 @@ if [ "$ENABLE" = 1 ]; then
 else
   echo
   echo "Installed. Review /etc/autopkg/config.toml, then:"
+  echo "  autopkg doctor                 # what weakens this setup on this host"
   echo "  autopkg -dry-run update        # see what a cycle would do"
   echo "  systemctl enable --now autopkg"
 fi

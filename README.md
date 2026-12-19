@@ -1,93 +1,111 @@
-# autopkg
+# autopkg 0.2
 
-A Go wrapper around **apt** and **dnf** that keeps a server patched without anyone touching the package manager.
+A Go wrapper around **apt** and **dnf** that keeps a server patched without anyone touching the package manager. Single static binary, standard library only.
 
-- Runs on the system clock and updates every *n* hours/days (`/etc/autopkg/config.toml`)
-- Blocks manual `apt` / `apt-get` / `dnf` / `yum` calls with a PATH shim
-- Has a task queue (installs/removals) that runs as part of each update, and can also be driven manually via `autopkg`
-- Restarts services that run outdated libraries (with a configurable blacklist)
-- Brings the machine onto the new kernel via live patch → kexec → reboot (configurable chain, window and delay)
-- Single static binary, standard library only, no runtime dependencies
+- Scheduled updates on the system clock (interval, anchor time, window, weekdays, jitter), pausable
+- Blocks manual `apt` / `apt-get` / `dnf` / `yum` with a PATH shim; read-only calls pass through
+- Task queue (install / remove / purge) applied during each update; also drivable by hand
+- Restarts services that run outdated libraries (blacklist / include list), verifies they come back
+- Kernel: **live patch (from the distro repos, a vendor client, or your own command) → kexec → reboot**, with window, delay, loop guard
+- Fail-safes: disk-space and dpkg-state preflight, plan limits, hooks (snapshots), health checks, notifications
 
 ## Install
 
 ```sh
-unzip autopkg-0.1.0.zip && cd autopkg
-sudo ./install.sh --disable-competitors     # add --enable to start the service immediately
-sudo $EDITOR /etc/autopkg/config.toml
+unzip autopkg-0.2.0.zip && cd autopkg
+sudo ./install.sh --disable-competitors      # add --enable to start the service immediately
+sudo $EDITOR /etc/autopkg/config.toml        # packaging/config.example.toml documents every option
 autopkg check-config
-sudo autopkg -dry-run update                # shows every command a cycle would run
+autopkg doctor                               # what weakens this setup on this host
+sudo autopkg -dry-run update                 # every command a cycle would run
 sudo systemctl enable --now autopkg
 ```
 
-Prebuilt binaries for linux/amd64 and linux/arm64 are in `dist/`. Or build: `make dist` (needs Go 1.21+).
-Recommended packages: `needrestart` (Debian/Ubuntu) for service restarts, `kexec-tools` for the kexec strategy, `dnf-plugins-core` on dnf4 systems for `needs-restarting`.
+Prebuilt binaries for linux/amd64 and linux/arm64 are in `dist/`; or `make dist` (Go 1.21+).
+Recommended packages: `needrestart` (Debian/Ubuntu), `dnf-plugins-core` (dnf4), `kexec-tools` (kexec strategy).
 
 ## Commands
 
-| command | what it does |
+| command | |
 |---|---|
-| `autopkg daemon` | the scheduler (what the systemd unit runs; `systemctl reload autopkg` re-reads config) |
-| `autopkg update` | run a full cycle now |
-| `autopkg install [--now] PKG…` | queue an install for the next cycle, or do it immediately |
-| `autopkg remove [--now] PKG…` | same, for removal |
-| `autopkg tasks [list\|cancel ID\|retry\|clear]` | manage the queue |
-| `autopkg status` | last/next run, queue, running vs newest kernel, pending restart |
-| `autopkg check-config` | validate config (unknown keys and bad values are errors) |
-| `autopkg raw TOOL ARGS…` | logged, locked escape hatch to the real `apt-get`/`dnf` (`shim.allow_raw`) |
-| `-dry-run` (global flag) | log commands instead of running them; state is not modified |
+| `autopkg daemon` | the scheduler (systemd runs this; `systemctl reload autopkg` re-reads config) |
+| `autopkg update [-force] [-no-services] [-no-kernel]` | run a full cycle now |
+| `autopkg kernel` | run only the kernel step |
+| `autopkg install\|remove\|purge [--now] PKG…` | queue for the next cycle, or apply now |
+| `autopkg tasks [list\|cancel ID\|retry\|clear]` | the queue |
+| `autopkg status [-json]` / `autopkg history` | schedule, kernel, pending restart / outcome of recent cycles |
+| `autopkg pause [12h\|3d\|forever]` / `resume` | stop scheduled updates **and** automatic restarts (manual `update` still works) |
+| `autopkg doctor` | competing updaters, missing tools, shim coverage, space, Secure Boot, … |
+| `autopkg check-config` | strict validation; unknown keys are errors |
+| `autopkg raw TOOL ARGS…` | logged, locked escape hatch to the real tool |
+| `-dry-run` | global flag (before or after the command): log commands, change nothing |
 
-## What one cycle does
+## One cycle
 
-1. refresh package metadata (abort on failure)
-2. apply holds (`apt-mark hold`, or `--exclude=` for dnf)
-3. run queued tasks in order; a task that fails `max_attempts` times is parked as FAILED (`autopkg tasks retry`)
-4. full upgrade (`apt-get dist-upgrade`, so new kernel packages actually install; `dnf upgrade`)
-5. restart services reported by `needrestart` / `dnf needs-restarting -s`, minus the blacklist
-6. kernel: if a newer kernel is installed than the running one, walk `kernel.strategy` in order
-   - `livepatch`: run `kcarectl --update` / `canonical-livepatch refresh` (or `livepatch_command`). Patches the *running* kernel; no restart.
-   - `kexec`: `kexec -l` the new kernel and `systemctl kexec`. Skips firmware and bootloader. Falls through if kexec-tools or the initrd is missing.
-   - `reboot`: `systemctl reboot`
-   - `none`: only flag "restart pending" in `autopkg status`
+1. **Preflight**: free space on `/var` and `/boot`; apt: `dpkg --audit`, auto-repaired with `dpkg --configure -a` after an interrupted run
+2. `pre_update` hook (non-zero exit aborts, e.g. a failed snapshot)
+3. Refresh metadata (with timeout), apply holds
+4. Queued tasks, in order. Protected packages can't be removed; allow/deny lists are re-checked at run time. A task that fails `max_attempts` times is parked
+5. **Plan** with a simulation: abort if the upgrade would remove more than `max_removals` packages (override once with `-force`)
+6. Upgrade (`apt-get dist-upgrade`, `dnf upgrade`), optional autoremove / cache clean
+7. Restart stale services minus the blacklist; each previously running unit must be active again (one retry)
+8. Health checks (`[health]`); failure fails the cycle and **vetoes any restart**
+9. Kernel step. If a newer kernel than the running one is installed, walk `kernel.strategy`:
+   - `livepatch`: sources in order `repo` / `vendor` / `command`; counts as done when one succeeds
+   - `kexec`: `kexec_file_load` first (works under Secure Boot), classic `kexec -l` as fallback
+   - `reboot`
+   Before kexec/reboot: window, pause, no veto, optional "nobody logged in", the new kernel's image and initramfs exist and are non-empty, package database clean, `pre_reboot` hook, `wall` warning + delay, loop guard (`min_reboot_interval`). If the restart command fails, state is rolled back and a loaded kexec image is unloaded.
+10. `post_update` hook; notifications
 
-   `kexec` and `reboot` respect `reboot_window` (a restart is deferred and the daemon retries every 30 s until the window opens), warn with `wall`, wait `reboot_delay`, and are refused if the last restart was less than `min_reboot_interval` ago (loop guard for a box that keeps booting the old kernel).
-   If updates need a reboot but the kernel is unchanged (glibc, systemd…), `reboot_if_required` triggers a plain reboot.
+A failure at 1–6 stops the cycle: no service restarts or reboots on top of a half-upgraded system. The outcome is saved before any restart, because a restart can kill this process. A persistent identical failure is notified once, not hourly.
 
-If step 1 or 4 fails, nothing after it runs: no service restarts or reboots on top of a half-upgraded system. A failed cycle is retried after `retry_interval`.
+## Live patching from the repositories
 
-Safety properties: all package/command arguments are passed as argv (never a shell); package names are validated; real binaries are called by absolute path with a scrubbed environment; one flock serializes the daemon, manual commands and the shim; SIGTERM never interrupts dpkg/rpm mid-run (the unit has `TimeoutStopSec=30min`); a missing config means defaults, a *broken* config makes the CLI refuse to run and the shim keep blocking.
+`kernel.livepatch.sources = ["repo", "vendor", "command"]`
+
+- **repo** (dnf / RHEL family): maps the running kernel to its patch package (`5.14.0-427.13.1.el9_4.x86_64` → `kpatch-patch-5_14_0-427_13_1`), checks it exists in the enabled repos, installs `kpatch` + that package with dnf, enables `kpatch.service` (patches reload at boot), then verifies via `kpatch list` that a patch module is loaded and enabled. Newer revisions of an installed patch package are also picked up by the normal upgrade. If the kernel has no patch package (too old, or repo not enabled) the source fails and the chain moves on. **Debian/Ubuntu have no live patches in their repos**, so on apt this source is skipped; use `vendor` (Canonical Livepatch, KernelCare).
+- **vendor**: `kcarectl --update` or `canonical-livepatch refresh`, whichever is installed.
+- **command**: any command you configure in `kernel.livepatch.command` (absolute path, no shell). This is how to plug in an **elivepatch** client: I did not hard-code its CLI because I couldn't verify its flags. Example: `command = "/usr/local/bin/elivepatch-client --apply"`, `sources = ["repo", "command"]`.
+- `kernel.livepatch.max_age = "30d"`: a live-patched box still has a newer kernel image waiting; after this long autopkg does a real restart anyway. Default is never.
+
+A live patch fixes the *running* kernel for the CVEs the vendor patched; it does not make the new image current.
+
+## Notifications, hooks, health
+
+- `[notify]`: `command` (env `AUTOPKG_EVENT` / `AUTOPKG_MESSAGE` / `AUTOPKG_HOST`) and/or `webhook_url` (JSON POST). Events: `failure`, `success`, `reboot`, `pending`. After a restart autopkg re-runs the health checks and reports.
+- `[hooks]`: `packaging/hooks/snapshot.sh` (btrfs / LVM) and `notify-mail.sh` are **examples**, installed to `/usr/local/lib/autopkg/hooks/`; adapt before use, they are not tested on real volumes.
+- Every blocked shim call, raw call, `--now` change and pause is written to the system log (`journalctl -t autopkg`).
 
 ## The shim, and its limits
 
-`install.sh` symlinks `/usr/local/bin/{apt,apt-get,dnf,yum}` to `autopkg`. Read-only calls (`apt search`, `dnf info`, `apt-get -s install …`) pass straight through; everything else, including anything it doesn't recognise, is refused with instructions. With `shim.auto_queue = true`, `apt install foo` becomes a queued task instead.
-
-This is **advisory**, as discussed:
-- `/usr/bin/apt-get` by absolute path, `ansible`'s apt/dnf modules, `dpkg -i`, `rpm -i`, `pip`, and anything that runs as a different PATH all bypass it.
-- On RHEL/Fedora, `sudo` uses `secure_path`, which doesn't include `/usr/local/bin`, so `sudo dnf …` skips the shim. Fix with a drop-in (`visudo -f /etc/sudoers.d/autopkg`): `Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"`.
-- Scripts that call `apt-get install` (cloud-init, Dockerfiles, vendor installers) will now fail unless you use `auto_queue` or `autopkg raw`.
-- Disable the distro's own updaters so they don't fight over the lock: `install.sh --disable-competitors` handles `apt-daily*`, `unattended-upgrades` and `dnf-automatic*`.
+`install.sh` symlinks `/usr/local/bin/{apt,apt-get,dnf,yum}` to `autopkg`. Anything it can't positively identify as read-only is refused; a broken config still blocks. **Advisory only**:
+- `/usr/bin/apt-get` by absolute path, Ansible's apt/dnf modules, `dpkg -i`, `rpm -i`, `pip` all bypass it.
+- RHEL/Fedora `sudo` uses `secure_path` without `/usr/local/bin`, so `sudo dnf …` bypasses it. Fix: `Defaults secure_path="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"` in a sudoers drop-in. `autopkg doctor` warns about this.
+- Scripts calling `apt-get install` will fail unless you set `shim.auto_queue = true` or use `autopkg raw`.
+- Disable the distro's updaters (`install.sh --disable-competitors`); `doctor` reports any still enabled.
 
 ## Honest caveats
 
-- "Never a security vuln" is the goal, not a guarantee: held packages, software installed outside the package manager, a deferred reboot window, and kernels without live-patch coverage all leave gaps. `autopkg status` shows pending restarts; watch it.
-- Live patching needs a vendor client (KernelCare, Canonical Livepatch); `kpatch` alone is not auto-detected. A live-patched box still runs the *old image* until its next real restart.
-- `kexec` can fail under Secure Boot lockdown or with some drivers; that's what the fallback chain is for. Test it once while you're at the console.
-- Fully automatic updates occasionally break things. Use `update.hold`, snapshot your VM/volume, and consider `autopkg -dry-run update` first.
-- apt `hold` entries that autopkg set are removed again if you drop them from `update.hold`; holds you set by hand are untouched.
+- "Never a vulnerability" is the goal, not a guarantee: held packages, software outside the package manager, a deferred restart window and kernels without live-patch coverage leave gaps. Watch `autopkg status` and set up `[notify]`.
+- `security_only` works with dnf only. Protected-package matching is on the package *name*.
+- Automatic updates occasionally break things. Use snapshots (`pre_update` hook), health checks and `max_removals`.
+- apt holds that autopkg set are removed again if you drop them from `update.hold`; holds you set by hand are untouched.
 
 ## Testing status
 
-Unit tests (`make test`) cover the TOML/config parser, scheduling, reboot windows, kernel version/flavor logic, shim classification, task lifecycle, lock behaviour, failed-upgrade abort and the kernel strategy chain with a fake runner. End-to-end on Ubuntu 24.04 (apt): queueing, real `install --now`, dry-run cycle, shim block/pass-through, lock contention, daemon start/stop.
-**Not yet exercised on real hardware:** the dnf backend, a real kexec/reboot/live-patch, and `needrestart`/`needs-restarting` against live output. Try those in a VM first.
+`make test` (about 45 unit tests, also run under `-race`): config/TOML, scheduling and jitter, windows, kernel version and flavor logic, plan parsing (apt, dnf4, dnf5 samples), kpatch naming and `kpatch list` parsing, shim classification, task lifecycle and policy, limits, hooks, health vetoes, service restart verification, every kernel gate, live-patch chain and max-age, notification dedup, locking.
+End to end on Ubuntu 24.04 (apt): queueing, real `install --now`, real upgrade simulation (50 packages parsed), dry-run cycle, doctor, pause/resume, shim, lock contention, daemon start/stop.
+**Not exercised on a real machine:** the dnf backend, `kpatch`/`kcarectl`/`canonical-livepatch` runs, a real kexec/reboot, `needrestart` / `dnf needs-restarting` on live output, the example hooks. Try these in a VM first.
 
 ## Layout
 
 ```
-main.go app.go daemon.go     CLI, update cycle, scheduler
-backend.go                   apt + dnf implementations (Backend interface)
-kernel.go services.go        kernel strategy chain, service restarts
-shim.go                      the blocking shim
-config.go toml.go            config + minimal TOML parser
-state.go lock.go runner.go   persisted state (/var/lib/autopkg), flock, command runner
-packaging/                   install.sh, uninstall.sh, systemd unit, example config
+main.go app.go daemon.go      CLI, update cycle, scheduler
+backend.go livepatch.go       apt + dnf, live patch sources
+kernel.go services.go         kernel strategy and gates, service restarts
+safety.go                     preflight, task policy, hooks, notify, health
+shim.go doctor.go             the blocking shim, host checks
+config.go toml.go             config + minimal TOML parser
+state.go lock.go runner.go    persisted state, flock, command runner
+packaging/                    install/uninstall, systemd unit, example config, example hooks
 ```

@@ -111,3 +111,48 @@ func contains(list []string, s string) bool {
 	}
 	return false
 }
+
+var weekdayNames = map[string]time.Weekday{
+	"sun": time.Sunday, "sunday": time.Sunday, "mon": time.Monday, "monday": time.Monday,
+	"tue": time.Tuesday, "tuesday": time.Tuesday, "wed": time.Wednesday, "wednesday": time.Wednesday,
+	"thu": time.Thursday, "thursday": time.Thursday, "fri": time.Friday, "friday": time.Friday,
+	"sat": time.Saturday, "saturday": time.Saturday,
+}
+
+// dayAllowed: an empty list means every day.
+func dayAllowed(days []string, t time.Time) bool {
+	if len(days) == 0 {
+		return true
+	}
+	for _, d := range days {
+		if wd, ok := weekdayNames[strings.ToLower(strings.TrimSpace(d))]; ok && wd == t.Weekday() {
+			return true
+		}
+	}
+	return false
+}
+
+// cmdlineOK checks that a configured command line starts with an absolute path.
+// Command lines are split on whitespace and run without a shell.
+func cmdlineOK(s string) error {
+	f := strings.Fields(s)
+	if len(f) == 0 {
+		return nil
+	}
+	if !strings.HasPrefix(f[0], "/") {
+		return fmt.Errorf("%q: command must be an absolute path", f[0])
+	}
+	return nil
+}
+
+func sleepCtx(ctxDone <-chan struct{}, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	select {
+	case <-time.After(d):
+		return true
+	case <-ctxDone:
+		return false
+	}
+}

@@ -2,36 +2,45 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 const usage = `autopkg - scheduled, locked, auto-updating wrapper around apt and dnf
 
 usage: autopkg [-config FILE] [-dry-run] <command> [args]
 
 commands:
-  daemon                     run the scheduler (this is what the systemd unit runs)
-  update                     run a full update cycle now
-  install [--now] PKG...     queue an install for the next update (or do it now)
-  remove  [--now] PKG...     queue a removal for the next update (or do it now)
-  tasks [list]               show the task queue
-  tasks cancel ID            drop a queued task
-  tasks retry                give failed tasks a fresh set of attempts
-  tasks clear                drop all tasks
-  status                     schedule, queue, kernel and reboot state
-  check-config               validate the config file and print the effective settings
-  raw TOOL ARGS...           escape hatch: run the real apt/apt-get/dnf/yum under the lock
+  daemon                         run the scheduler (what the systemd unit runs)
+  update [flags]                 run a full update cycle now
+        -force                   ignore safety.max_removals / max_upgrades
+        -no-services             skip service restarts
+        -no-kernel               skip the kernel / restart step
+  kernel                         run only the kernel step (live patch / kexec / reboot)
+  install|remove|purge [--now] PKG...
+                                 queue a change for the next update (or do it now)
+  tasks [list]                   show the task queue
+  tasks cancel ID | retry | clear
+  status [-json]                 schedule, queue, kernel and restart state
+  history                        outcome of recent update cycles
+  pause [DURATION|forever]       stop scheduled updates and restarts (default 24h)
+  resume                         undo pause
+  doctor                         check this host for things that weaken autopkg
+  check-config                   validate the config file and print effective settings
+  raw TOOL ARGS...               escape hatch: run the real apt/apt-get/dnf/yum under the lock
   version
 
 Invoked as apt, apt-get, dnf or yum (via symlinks in /usr/local/bin) it acts as
@@ -40,8 +49,10 @@ the blocking shim for manual package manager calls.
 
 func main() { os.Exit(run(os.Args)) }
 
+var logLevel slog.LevelVar
+
 func setupLogging() {
-	opts := &slog.HandlerOptions{}
+	opts := &slog.HandlerOptions{Level: &logLevel}
 	if os.Getenv("JOURNAL_STREAM") != "" { // journald adds its own timestamps
 		opts.ReplaceAttr = func(_ []string, a slog.Attr) slog.Attr {
 			if a.Key == slog.TimeKey {
@@ -53,7 +64,46 @@ func setupLogging() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, opts)))
 }
 
+func applyLogLevel(cfg *Config) { logLevel.Set(logLevels[cfg.General.LogLevel]) }
+
 func configPath() string { return envOr("AUTOPKG_CONFIG", defaultConfigFile) }
+
+// extractDryRun removes -dry-run / --dry-run tokens that appear before `raw`
+// (after it they belong to the real package manager).
+func extractDryRun(args []string) ([]string, bool) {
+	var out []string
+	dry := false
+	seenRaw := false
+	skipNext := false
+	for i, a := range args {
+		switch {
+		case skipNext:
+			skipNext = false
+		case seenRaw:
+		case a == "-config" || a == "--config":
+			skipNext = true
+		case a == "-dry-run" || a == "--dry-run":
+			dry = true
+			continue
+		case a == "raw":
+			seenRaw = true
+		}
+		out = append(out, args[i])
+	}
+	return out, dry
+}
+
+func stopOnSignal() <-chan struct{} {
+	stop := make(chan struct{})
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sig
+		fmt.Fprintln(os.Stderr, "autopkg: stop requested; finishing the current package operation first")
+		close(stop)
+	}()
+	return stop
+}
 
 func run(argv []string) int {
 	setupLogging()
@@ -66,12 +116,12 @@ func run(argv []string) int {
 		return shimMain(base, argv[1:], cfg)
 	}
 
+	args, dry := extractDryRun(argv[1:])
 	fs := flag.NewFlagSet("autopkg", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	cfgPath := fs.String("config", configPath(), "config file")
-	dry := fs.Bool("dry-run", false, "log what would be done without doing it")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
-	if err := fs.Parse(argv[1:]); err != nil {
+	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -82,7 +132,7 @@ func run(argv []string) int {
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
-	cmd, args := rest[0], rest[1:]
+	cmd, cargs := rest[0], rest[1:]
 
 	if cmd == "version" {
 		fmt.Println("autopkg", version)
@@ -93,13 +143,15 @@ func run(argv []string) int {
 		fmt.Fprintln(os.Stderr, "autopkg: config error:", err)
 		return 1
 	}
-	cfg.DryRun = *dry
+	cfg.DryRun = dry
+	applyLogLevel(cfg)
 
 	if cmd == "check-config" {
 		return cmdCheckConfig(cfg, *cfgPath)
 	}
-	needRoot := cmd != "status" && !(cmd == "tasks" && (len(args) == 0 || args[0] == "list"))
-	if needRoot && os.Geteuid() != 0 && !*dry {
+	readOnly := map[string]bool{"status": true, "history": true, "doctor": true}
+	needRoot := !readOnly[cmd] && !(cmd == "tasks" && (len(cargs) == 0 || cargs[0] == "list"))
+	if needRoot && os.Geteuid() != 0 && !dry {
 		fmt.Fprintln(os.Stderr, "autopkg: this command needs root")
 		return 1
 	}
@@ -114,15 +166,25 @@ func run(argv []string) int {
 	case "daemon":
 		rerr = daemon(*cfgPath, cfg)
 	case "update":
-		rerr = app.cmdUpdate()
-	case "install", "remove":
-		rerr = app.cmdChange(cmd, args)
+		rerr = app.cmdUpdate(cargs)
+	case "kernel":
+		rerr = app.cmdKernel()
+	case "install", "remove", "purge":
+		rerr = app.cmdChange(cmd, cargs)
 	case "tasks":
-		rerr = app.cmdTasks(args)
+		rerr = app.cmdTasks(cargs)
 	case "status":
-		rerr = app.cmdStatus()
+		rerr = app.cmdStatus(cargs)
+	case "history":
+		rerr = app.cmdHistory()
+	case "pause":
+		rerr = app.cmdPause(cargs)
+	case "resume":
+		rerr = app.cmdResume()
+	case "doctor":
+		return app.doctor(context.Background())
 	case "raw":
-		rerr = app.cmdRaw(args)
+		rerr = app.cmdRaw(cargs)
 	default:
 		fmt.Fprintf(os.Stderr, "autopkg: unknown command %q\n\n%s", cmd, usage)
 		return 2
@@ -145,13 +207,40 @@ func (a *App) lockOrWait(wait time.Duration) (*fileLock, error) {
 	return l, nil
 }
 
-func (a *App) cmdUpdate() error {
+func (a *App) warnIfPaused() {
+	if st, err := a.paths.loadState(); err == nil && st.paused(time.Now()) {
+		fmt.Fprintf(os.Stderr, "autopkg: note: scheduled updates are paused until %s; running because you asked\n",
+			st.PausedUntil.Local().Format("2006-01-02 15:04"))
+	}
+}
+
+func (a *App) cmdUpdate(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	var o RunOpts
+	fs.BoolVar(&o.Force, "force", false, "ignore safety.max_removals / max_upgrades")
+	fs.BoolVar(&o.NoServices, "no-services", false, "skip service restarts")
+	fs.BoolVar(&o.NoKernel, "no-kernel", false, "skip the kernel / restart step")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	a.warnIfPaused()
 	l, err := a.lockOrWait(30 * time.Minute)
 	if err != nil {
 		return err
 	}
 	defer l.release()
-	return a.runUpdate(context.Background())
+	a.stop = stopOnSignal()
+	return a.runUpdate(context.Background(), o)
+}
+
+func (a *App) cmdKernel() error {
+	l, err := a.lockOrWait(30 * time.Minute)
+	if err != nil {
+		return err
+	}
+	defer l.release()
+	a.stop = stopOnSignal()
+	return a.handleKernel(context.Background(), "")
 }
 
 func (a *App) cmdChange(action string, args []string) error {
@@ -162,6 +251,9 @@ func (a *App) cmdChange(action string, args []string) error {
 	}
 	pkgs := fs.Args()
 	if err := validPackages(pkgs); err != nil {
+		return err
+	}
+	if err := a.taskPolicy(action, pkgs); err != nil {
 		return err
 	}
 	if !*now {
@@ -179,13 +271,23 @@ func (a *App) cmdChange(action string, args []string) error {
 	}
 	defer l.release()
 	ctx := context.Background()
-	if err := a.be.Refresh(ctx); err != nil {
+	if err := a.preflight(ctx); err != nil {
+		return fmt.Errorf("preflight: %w", err)
+	}
+	rctx, cancel := context.WithTimeout(ctx, a.cfg.Update.RefreshTimeout)
+	defer cancel()
+	if err := a.be.Refresh(rctx); err != nil {
 		return err
 	}
-	if action == "install" {
+	slog.Warn("manual package change", "action", action, "packages", pkgs, "uid", os.Getuid(), "sudo_user", os.Getenv("SUDO_USER"))
+	audit(fmt.Sprintf("manual %s --now %s (%s)", action, strings.Join(pkgs, " "), whoAmI()))
+	switch action {
+	case "install":
 		return a.be.Install(ctx, pkgs)
+	case "remove":
+		return a.be.Remove(ctx, pkgs)
 	}
-	return a.be.Remove(ctx, pkgs)
+	return a.be.Purge(ctx, pkgs)
 }
 
 func (a *App) cmdTasks(args []string) error {
@@ -252,43 +354,146 @@ func (a *App) cmdTasks(args []string) error {
 	return fmt.Errorf("unknown tasks subcommand %q", sub)
 }
 
-func (a *App) cmdStatus() error {
+type statusInfo struct {
+	Backend       string    `json:"backend"`
+	Interval      string    `json:"interval"`
+	LastRun       time.Time `json:"last_run"`
+	LastSuccess   time.Time `json:"last_success"`
+	LastError     string    `json:"last_error,omitempty"`
+	NextRun       time.Time `json:"next_run"`
+	Paused        bool      `json:"paused"`
+	PausedUntil   time.Time `json:"paused_until"`
+	RunningKernel string    `json:"running_kernel"`
+	NewestKernel  string    `json:"newest_kernel"`
+	RebootPending bool      `json:"restart_pending"`
+	RebootReason  string    `json:"restart_reason,omitempty"`
+	TasksPending  int       `json:"tasks_pending"`
+	TasksFailed   int       `json:"tasks_failed"`
+}
+
+func (a *App) status() (*statusInfo, error) {
 	st, err := a.paths.loadState()
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	running := kernelRelease()
+	i := &statusInfo{
+		Backend: a.be.Name(), Interval: a.cfg.Update.Interval.String(),
+		LastRun: st.LastRun, LastSuccess: st.LastSuccess, LastError: st.LastError,
+		NextRun: nextRun(a.cfg, st, now, now), Paused: st.paused(now), PausedUntil: st.PausedUntil,
+		RunningKernel: running, NewestKernel: newestKernel(a.paths.Boot, running),
+		RebootPending: st.RebootPending, RebootReason: st.RebootReason,
+	}
+	for _, t := range st.Tasks {
+		if t.Failed {
+			i.TasksFailed++
+		} else {
+			i.TasksPending++
+		}
+	}
+	return i, nil
+}
+
+func (a *App) cmdStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	i, err := a.status()
 	if err != nil {
 		return err
 	}
-	fmt.Printf("backend:        %s\n", a.be.Name())
-	fmt.Printf("interval:       %s", a.cfg.Update.Interval)
-	if a.cfg.Update.RunAt != "" {
-		fmt.Printf(" (anchored at %s)", a.cfg.Update.RunAt)
+	if *asJSON {
+		b, _ := json.MarshalIndent(i, "", "  ")
+		fmt.Println(string(b))
+		return nil
 	}
-	fmt.Println()
 	ts := func(t time.Time) string {
 		if t.IsZero() {
 			return "never"
 		}
 		return t.Local().Format("2006-01-02 15:04:05")
 	}
-	fmt.Printf("last run:       %s\n", ts(st.LastRun))
-	fmt.Printf("last success:   %s\n", ts(st.LastSuccess))
-	if st.LastError != "" {
-		fmt.Printf("last error:     %s\n", st.LastError)
+	fmt.Printf("backend:        %s\n", i.Backend)
+	fmt.Printf("interval:       %s", i.Interval)
+	if a.cfg.Update.RunAt != "" {
+		fmt.Printf(" (anchored at %s)", a.cfg.Update.RunAt)
 	}
-	fmt.Printf("next run:       %s\n", ts(nextRun(a.cfg, st, time.Now(), time.Now())))
-	running := kernelRelease()
-	newest := newestKernel(a.paths.Boot, running)
-	fmt.Printf("kernel:         running %s, newest installed %s\n", running, orDash(newest))
-	if st.RebootPending {
-		fmt.Printf("restart:        PENDING (%s)\n", st.RebootReason)
+	fmt.Println()
+	if i.Paused {
+		fmt.Printf("PAUSED until:   %s\n", ts(i.PausedUntil))
 	}
-	pending := 0
-	for _, t := range st.Tasks {
-		if !t.Failed {
-			pending++
+	fmt.Printf("last run:       %s\n", ts(i.LastRun))
+	fmt.Printf("last success:   %s\n", ts(i.LastSuccess))
+	if i.LastError != "" {
+		fmt.Printf("last error:     %s\n", i.LastError)
+	}
+	fmt.Printf("next run:       %s\n", ts(i.NextRun))
+	fmt.Printf("kernel:         running %s, newest installed %s\n", i.RunningKernel, orDash(i.NewestKernel))
+	if i.RebootPending {
+		fmt.Printf("restart:        PENDING (%s)\n", i.RebootReason)
+	}
+	fmt.Printf("tasks:          %d pending, %d failed\n", i.TasksPending, i.TasksFailed)
+	return nil
+}
+
+func (a *App) cmdHistory() error {
+	st, err := a.paths.loadState()
+	if err != nil {
+		return err
+	}
+	if len(st.History) == 0 {
+		fmt.Println("no update cycles recorded yet")
+	}
+	for i := len(st.History) - 1; i >= 0; i-- {
+		h := st.History[i]
+		res := "ok    "
+		if !h.OK {
+			res = "FAILED"
+		}
+		fmt.Printf("%s  %s  took %-6s upgraded %-3d removed %-3d tasks %-2d restarted %d\n",
+			h.Start.Local().Format("2006-01-02 15:04"), res, h.End.Sub(h.Start).Round(time.Second),
+			h.Upgrades, h.Removals, h.Tasks, len(h.Restarted))
+		if h.Error != "" {
+			fmt.Printf("    %s\n", strings.ReplaceAll(h.Error, "\n", "\n    "))
 		}
 	}
-	fmt.Printf("tasks:          %d pending, %d failed\n", pending, len(st.Tasks)-pending)
 	return nil
+}
+
+func (a *App) cmdPause(args []string) error {
+	d := 24 * time.Hour
+	until := time.Time{}
+	if len(args) > 0 {
+		if args[0] == "forever" {
+			until = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+		} else {
+			var err error
+			if d, err = parseDuration(args[0]); err != nil || d <= 0 {
+				return fmt.Errorf("usage: autopkg pause [DURATION|forever]  (e.g. 12h, 3d)")
+			}
+		}
+	}
+	if until.IsZero() {
+		until = time.Now().Add(d)
+	}
+	if _, err := a.paths.withState(func(s *State) { s.PausedUntil = until }); err != nil {
+		return err
+	}
+	audit(fmt.Sprintf("paused until %s (%s)", until.Format(time.RFC3339), whoAmI()))
+	fmt.Printf("paused until %s (scheduled updates and automatic restarts are off; `autopkg update` still works)\n",
+		until.Local().Format("2006-01-02 15:04"))
+	return nil
+}
+
+func (a *App) cmdResume() error {
+	_, err := a.paths.withState(func(s *State) { s.PausedUntil = time.Time{} })
+	if err == nil {
+		fmt.Println("resumed")
+	}
+	return err
 }
 
 func orDash(s string) string {
@@ -300,13 +505,18 @@ func orDash(s string) string {
 
 func cmdCheckConfig(cfg *Config, path string) int {
 	fmt.Printf("%s: OK\n\n", path)
-	fmt.Printf("backend            %s\n", cfg.General.Backend)
-	fmt.Printf("interval           %s (retry after failure: %s)\n", cfg.Update.Interval, cfg.Update.RetryInterval)
-	fmt.Printf("run_at             %s\n", orDash(cfg.Update.RunAt))
-	fmt.Printf("hold               %v\n", cfg.Update.Hold)
-	fmt.Printf("restart services   %v (blacklist %v)\n", cfg.Services.Restart, cfg.Services.Blacklist)
-	fmt.Printf("kernel strategy    %v, window %s, delay %s\n", cfg.Kernel.Strategy, orDash(cfg.Kernel.RebootWindow), cfg.Kernel.RebootDelay)
-	fmt.Printf("shim               readonly passthrough=%v auto_queue=%v raw=%v\n", cfg.Shim.AllowReadonly, cfg.Shim.AutoQueue, cfg.Shim.AllowRaw)
+	fmt.Printf("backend              %s\n", cfg.General.Backend)
+	fmt.Printf("interval             %s (retry after failure: %s, jitter %s)\n", cfg.Update.Interval, cfg.Update.RetryInterval, cfg.Update.Jitter)
+	fmt.Printf("run_at / window      %s / %s   days %v\n", orDash(cfg.Update.RunAt), orDash(cfg.Update.Window), cfg.Update.Days)
+	fmt.Printf("hold                 %v\n", cfg.Update.Hold)
+	fmt.Printf("safety               min free /var %d MB, /boot %d MB, max removals %d, max upgrades %d\n",
+		cfg.Safety.MinFreeVarMB, cfg.Safety.MinFreeBootMB, cfg.Safety.MaxRemovals, cfg.Safety.MaxUpgrades)
+	fmt.Printf("restart services     %v (verify %v, blacklist %v)\n", cfg.Services.Restart, cfg.Services.Verify, cfg.Services.Blacklist)
+	fmt.Printf("health               services %v, commands %v\n", cfg.Health.Services, cfg.Health.Commands)
+	fmt.Printf("kernel strategy      %v, window %s, delay %s\n", cfg.Kernel.Strategy, orDash(cfg.Kernel.RebootWindow), cfg.Kernel.RebootDelay)
+	fmt.Printf("live patch sources   %v (max age %s)\n", cfg.Kernel.Livepatch.Sources, cfg.Kernel.Livepatch.MaxAge)
+	fmt.Printf("notify               %v command=%s webhook=%v\n", cfg.Notify.On, orDash(cfg.Notify.Command), cfg.Notify.WebhookURL != "")
+	fmt.Printf("shim                 readonly passthrough=%v auto_queue=%v raw=%v\n", cfg.Shim.AllowReadonly, cfg.Shim.AutoQueue, cfg.Shim.AllowRaw)
 	return 0
 }
 
@@ -328,6 +538,7 @@ func (a *App) cmdRaw(args []string) error {
 	}
 	defer l.release()
 	slog.Warn("raw package manager invocation", "cmd", real, "args", args[1:], "uid", os.Getuid(), "sudo_user", os.Getenv("SUDO_USER"))
+	audit(fmt.Sprintf("raw: %s %s (%s)", filepath.Base(real), strings.Join(args[1:], " "), whoAmI()))
 	cmd := exec.Command(real, args[1:]...)
 	cmd.Env = append(baseEnv(), "TERM="+os.Getenv("TERM"))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

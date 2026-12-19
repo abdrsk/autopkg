@@ -14,6 +14,7 @@ type Paths struct {
 	StateLock string // short-held, protects state.json read-modify-write
 	RunLock   string // held for the whole of any package operation
 	Boot      string
+	VarDir    string // filesystem checked for free space before an update
 }
 
 func defaultPaths() Paths {
@@ -24,6 +25,7 @@ func defaultPaths() Paths {
 		StateLock: filepath.Join(dir, "state.lock"),
 		RunLock:   envOr("AUTOPKG_RUN_LOCK", "/run/autopkg.lock"),
 		Boot:      envOr("AUTOPKG_BOOT_DIR", "/boot"),
+		VarDir:    envOr("AUTOPKG_VAR_DIR", "/var"),
 	}
 }
 
@@ -45,16 +47,37 @@ type Task struct {
 }
 
 type State struct {
-	NextTaskID    int       `json:"next_task_id"`
-	Tasks         []Task    `json:"tasks"`
-	Held          []string  `json:"held,omitempty"` // holds we applied (apt)
-	LastRun       time.Time `json:"last_run"`
-	LastSuccess   time.Time `json:"last_success"`
-	LastError     string    `json:"last_error,omitempty"`
-	RebootPending bool      `json:"reboot_pending"`
-	RebootReason  string    `json:"reboot_reason,omitempty"`
-	LastReboot    time.Time `json:"last_reboot"`
+	NextTaskID    int            `json:"next_task_id"`
+	Tasks         []Task         `json:"tasks"`
+	Held          []string       `json:"held,omitempty"` // holds we applied (apt)
+	LastRun       time.Time      `json:"last_run"`
+	LastSuccess   time.Time      `json:"last_success"`
+	LastError     string         `json:"last_error,omitempty"`
+	RebootPending bool           `json:"reboot_pending"`
+	RebootReason  string         `json:"reboot_reason,omitempty"`
+	LastReboot    time.Time      `json:"last_reboot"`
+	StaleSince    time.Time      `json:"stale_since"` // when a newer kernel than the running one was first seen
+	PausedUntil   time.Time      `json:"paused_until"`
+	JitterNS      int64          `json:"jitter_ns"`
+	History       []HistoryEntry `json:"history,omitempty"`
 }
+
+const maxHistory = 30
+const reasonInProgress = "restart in progress"
+
+type HistoryEntry struct {
+	Start     time.Time `json:"start"`
+	End       time.Time `json:"end"`
+	OK        bool      `json:"ok"`
+	Error     string    `json:"error,omitempty"`
+	Upgrades  int       `json:"upgrades"`
+	Removals  int       `json:"removals"`
+	Tasks     int       `json:"tasks"`
+	Restarted []string  `json:"restarted,omitempty"`
+	Kernel    string    `json:"kernel,omitempty"`
+}
+
+func (s *State) paused(now time.Time) bool { return now.Before(s.PausedUntil) }
 
 func (p Paths) loadState() (*State, error) {
 	b, err := os.ReadFile(p.StateFile)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -124,6 +125,10 @@ func findInitrd(bootDir, ver string) string {
 	return ""
 }
 
+// postRebootWait keeps this process from starting another cycle while the
+// system is going down.
+var postRebootWait = 2 * time.Minute
+
 func (a *App) rebootAllowedNow() (bool, string) {
 	ok, err := inWindow(a.cfg.Kernel.RebootWindow, time.Now())
 	if err != nil {
@@ -135,9 +140,67 @@ func (a *App) rebootAllowedNow() (bool, string) {
 	return true, ""
 }
 
+// restartGate decides whether a kexec/reboot may happen right now.
+func (a *App) restartGate(ctx context.Context, blockReason string) (bool, string) {
+	if st, err := a.paths.loadState(); err == nil && st.paused(time.Now()) {
+		return false, "autopkg is paused"
+	}
+	if blockReason != "" {
+		return false, blockReason
+	}
+	if ok, why := a.rebootAllowedNow(); !ok {
+		return false, why
+	}
+	if a.cfg.Kernel.DeferIfLoggedIn {
+		if out, _, err := a.run.Capture(ctx, "/usr/bin/who"); err == nil && strings.TrimSpace(out) != "" {
+			return false, "users are logged in (kernel.defer_if_logged_in)"
+		}
+	}
+	return true, ""
+}
+
+// kernelReady refuses to restart into a kernel whose files look incomplete
+// (e.g. an interrupted package configuration left no initramfs).
+func (a *App) kernelReady(ctx context.Context, ver string) error {
+	if ver != "" {
+		img := filepath.Join(a.paths.Boot, "vmlinuz-"+ver)
+		if fi, err := os.Stat(img); err != nil || fi.Size() == 0 {
+			return fmt.Errorf("kernel image %s is missing or empty", img)
+		}
+		initrd := findInitrd(a.paths.Boot, ver)
+		if initrd == "" {
+			return fmt.Errorf("no initramfs for kernel %s in %s", ver, a.paths.Boot)
+		}
+		if fi, err := os.Stat(initrd); err != nil || fi.Size() == 0 {
+			return fmt.Errorf("initramfs %s is empty", initrd)
+		}
+	}
+	if pf, ok := a.be.(Preflighter); ok {
+		if err := pf.Preflight(ctx, false); err != nil {
+			return fmt.Errorf("package database not clean: %w", err)
+		}
+	}
+	return nil
+}
+
+// setPending records a pending restart, notifying only when it changes.
+func (a *App) setPending(reason string) {
+	st, _ := a.paths.loadState()
+	changed := st == nil || !st.RebootPending || st.RebootReason != reason
+	a.record(func(s *State) { s.RebootPending, s.RebootReason = true, reason })
+	if changed {
+		a.notify("pending", "restart pending: "+reason)
+	}
+}
+
+func (a *App) clearPending() {
+	a.record(func(s *State) { s.RebootPending, s.RebootReason, s.StaleSince = false, "", time.Time{} })
+}
+
 // handleKernel brings the machine onto the newest kernel using the configured
-// strategy chain, or records that a reboot is pending until the window opens.
-func (a *App) handleKernel(ctx context.Context) error {
+// strategy chain, or records that a restart is pending until it is allowed.
+// blockReason, if set, vetoes any restart (live patching is still allowed).
+func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 	running := kernelRelease()
 	newest := newestKernel(a.paths.Boot, running)
 	stale := newest != "" && versionCompare(newest, running) > 0
@@ -145,108 +208,110 @@ func (a *App) handleKernel(ctx context.Context) error {
 	if err != nil {
 		slog.Warn("could not query reboot-required", "err", err)
 	}
-
+	prev, _ := a.paths.loadState()
+	already := prev != nil && prev.RebootPending // repeat visits while waiting are logged quietly
+	lvl := slog.LevelInfo
+	if already {
+		lvl = slog.LevelDebug
+	}
 	if !stale && !needReboot {
-		a.record(func(s *State) { s.RebootPending, s.RebootReason = false, "" })
+		a.clearPending()
 		slog.Info("kernel up to date", "running", running)
 		return nil
 	}
 
+	now := time.Now()
+	staleSince := now
+	if stale {
+		if st, err := a.paths.loadState(); err == nil && !st.StaleSince.IsZero() {
+			staleSince = st.StaleSince
+		}
+		a.record(func(s *State) {
+			if s.StaleSince.IsZero() {
+				s.StaleSince = now
+			}
+		})
+	} else {
+		a.record(func(s *State) { s.StaleSince = time.Time{} })
+	}
+
 	strategy := a.cfg.Kernel.Strategy
-	if !stale {
-		// Libc/systemd/microcode etc.: only a plain reboot helps.
+	reason := "reboot required by installed updates"
+	if stale {
+		reason = fmt.Sprintf("kernel %s installed, running %s", newest, running)
+	} else {
+		// glibc, systemd, microcode...: only a plain reboot helps.
 		if !a.cfg.Kernel.RebootIfRequired {
 			slog.Warn("reboot required by installed updates; reboot_if_required=false, leaving it to you")
-			a.record(func(s *State) { s.RebootPending, s.RebootReason = true, "reboot required (non-kernel)" })
+			a.setPending(reason)
 			return nil
 		}
 		strategy = []string{"reboot"}
 	}
-	reason := "reboot required"
-	if stale {
-		reason = fmt.Sprintf("kernel %s installed, running %s", newest, running)
-	}
-	slog.Info("kernel action needed", "reason", reason, "strategy", strategy)
+	slog.Log(ctx, lvl, "kernel action needed", "reason", reason, "strategy", strategy)
 
+	var errs []error
 	for _, mode := range strategy {
 		switch mode {
 		case "none":
-			a.record(func(s *State) { s.RebootPending, s.RebootReason = true, reason })
+			a.setPending(reason)
 			return nil
+
 		case "livepatch":
 			if !stale {
 				continue
 			}
-			done, err := a.tryLivepatch(ctx)
+			ok, err := a.tryLivepatch(ctx, running)
 			if err != nil {
-				slog.Warn("livepatch failed, trying next strategy", "err", err)
+				errs = append(errs, err)
 			}
-			if done {
-				a.record(func(s *State) { s.RebootPending, s.RebootReason = false, "" })
-				slog.Info("live patches applied; the new kernel image will be used at the next natural reboot")
-				return nil
-			}
-		case "kexec":
-			if !stale {
+			if !ok {
 				continue
 			}
-			ok, why := a.rebootAllowedNow()
-			if !ok {
-				a.record(func(s *State) { s.RebootPending, s.RebootReason = true, reason+" ("+why+")" })
-				slog.Info("deferring kexec", "why", why)
+			if max := a.cfg.Kernel.Livepatch.MaxAge; max > 0 && now.Sub(staleSince) > max {
+				slog.Warn("live patches are in place, but the newer kernel has been waiting longer than kernel.livepatch.max_age; moving on to a restart",
+					"waiting", now.Sub(staleSince).Round(time.Hour), "max_age", max)
+				continue
+			}
+			a.record(func(s *State) { s.RebootPending, s.RebootReason = false, "" })
+			slog.Info("running kernel is live-patched; the newer image will be used at the next restart", "installed", newest, "running", running)
+			return nil
+
+		case "kexec", "reboot":
+			if mode == "kexec" && !stale {
+				continue
+			}
+			if ok, why := a.restartGate(ctx, blockReason); !ok {
+				slog.Log(ctx, lvl, "deferring restart", "mode", mode, "why", why)
+				a.setPending(reason + " (" + why + ")")
 				return nil
 			}
-			if err := a.tryKexec(ctx, newest); err != nil {
-				slog.Warn("kexec unavailable, trying next strategy", "err", err)
+			if stale {
+				if err := a.kernelReady(ctx, newest); err != nil {
+					a.setPending(reason + " (not ready: " + err.Error() + ")")
+					return fmt.Errorf("refusing to restart into kernel %s: %w", newest, err)
+				}
+			}
+			if mode == "reboot" {
+				return a.doReboot(ctx, reason, nil, systemctlBin, "reboot")
+			}
+			if err := a.tryKexec(ctx, newest, reason); err != nil {
+				slog.Warn("kexec failed, trying next strategy", "err", err)
+				errs = append(errs, err)
 				continue
 			}
 			return nil
-		case "reboot":
-			ok, why := a.rebootAllowedNow()
-			if !ok {
-				a.record(func(s *State) { s.RebootPending, s.RebootReason = true, reason+" ("+why+")" })
-				slog.Info("deferring reboot", "why", why)
-				return nil
-			}
-			return a.doReboot(ctx, "/usr/bin/systemctl", "reboot")
 		}
 	}
-	a.record(func(s *State) { s.RebootPending, s.RebootReason = true, reason+" (no strategy succeeded)" })
-	return fmt.Errorf("no kernel strategy succeeded: %s", reason)
+	a.setPending(reason + " (no strategy succeeded)")
+	return fmt.Errorf("no kernel strategy succeeded for: %s: %w", reason, errors.Join(errs...))
 }
 
-// tryLivepatch runs the configured or auto-detected live-patch client. It
-// reports done=true only when a client ran successfully. Live patching fixes
-// the *running* kernel; it does not make the newly installed image current.
-func (a *App) tryLivepatch(ctx context.Context) (bool, error) {
-	cmd := strings.Fields(a.cfg.Kernel.LivepatchCommand)
-	if len(cmd) == 0 {
-		for _, c := range [][]string{
-			{"/usr/bin/kcarectl", "--update"},
-			{"/usr/sbin/kcarectl", "--update"},
-			{"/snap/bin/canonical-livepatch", "refresh"},
-			{"/usr/bin/canonical-livepatch", "refresh"},
-		} {
-			if _, err := os.Stat(c[0]); err == nil {
-				cmd = c
-				break
-			}
-		}
-	}
-	if len(cmd) == 0 {
-		return false, fmt.Errorf("no live-patch client found (kcarectl / canonical-livepatch)")
-	}
-	if err := a.run.Run(ctx, nil, cmd[0], cmd[1:]...); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func (a *App) tryKexec(ctx context.Context, ver string) error {
+func (a *App) tryKexec(ctx context.Context, ver, reason string) error {
 	img := filepath.Join(a.paths.Boot, "vmlinuz-"+ver)
 	initrd := findInitrd(a.paths.Boot, ver)
 	if initrd == "" {
-		return fmt.Errorf("no initrd found for %s", ver)
+		return fmt.Errorf("no initramfs found for %s", ver)
 	}
 	kexec := ""
 	for _, p := range []string{"/usr/sbin/kexec", "/sbin/kexec", "/usr/bin/kexec"} {
@@ -258,35 +323,61 @@ func (a *App) tryKexec(ctx context.Context, ver string) error {
 	if kexec == "" {
 		return fmt.Errorf("kexec-tools is not installed")
 	}
-	if err := a.run.Run(ctx, nil, kexec, "-l", img, "--initrd="+initrd, "--reuse-cmdline"); err != nil {
-		return fmt.Errorf("kexec -l: %w", err)
+	// -s uses kexec_file_load, which is the variant that works under Secure Boot.
+	err := a.run.Run(ctx, nil, kexec, "-s", "-l", img, "--initrd="+initrd, "--reuse-cmdline")
+	if err != nil {
+		slog.Info("kexec -s failed, trying the classic syscall", "err", err)
+		err = a.run.Run(ctx, nil, kexec, "-l", img, "--initrd="+initrd, "--reuse-cmdline")
 	}
-	return a.doReboot(ctx, "/usr/bin/systemctl", "kexec")
+	if err != nil {
+		return fmt.Errorf("loading kernel with kexec: %w", err)
+	}
+	undo := func() { _ = a.run.Run(context.Background(), nil, kexec, "-u") }
+	return a.doReboot(ctx, reason, undo, systemctlBin, "kexec")
 }
 
-// doReboot applies the safety interval and warning delay, then triggers it.
-func (a *App) doReboot(ctx context.Context, name string, args ...string) error {
-	st, _ := a.paths.loadState()
-	if st != nil && !st.LastReboot.IsZero() && time.Since(st.LastReboot) < a.cfg.Kernel.MinRebootInterval {
-		a.record(func(s *State) { s.RebootPending, s.RebootReason = true, "reboot loop guard" })
-		return fmt.Errorf("refusing to restart again: last restart was %s ago (min_reboot_interval=%s); the machine may be booting an old kernel",
-			time.Since(st.LastReboot).Round(time.Minute), a.cfg.Kernel.MinRebootInterval)
-	}
-	msg := fmt.Sprintf("autopkg: restarting in %s to apply security updates", a.cfg.Kernel.RebootDelay)
-	slog.Info(msg)
-	if !a.cfg.DryRun {
-		_ = a.run.Run(ctx, nil, "/usr/bin/wall", msg)
-		select {
-		case <-time.After(a.cfg.Kernel.RebootDelay):
-		case <-ctx.Done():
-			return ctx.Err()
+// doReboot applies the loop guard, hook and warning delay, then triggers the
+// restart. undo (optional) is called if the restart is not carried out.
+func (a *App) doReboot(ctx context.Context, reason string, undo func(), name string, args ...string) error {
+	abort := func(err error) error {
+		if undo != nil {
+			undo()
 		}
-		a.record(func(s *State) {
-			s.LastReboot = time.Now()
-			s.RebootPending = true
-			s.RebootReason = "restart in progress"
-		})
-		_ = a.run.Run(ctx, nil, "/usr/bin/sync")
+		return err
 	}
-	return a.run.Run(ctx, nil, name, args...)
+	st, _ := a.paths.loadState()
+	prev := time.Time{}
+	if st != nil {
+		prev = st.LastReboot
+	}
+	if !prev.IsZero() && time.Since(prev) < a.cfg.Kernel.MinRebootInterval {
+		a.setPending("restart loop guard")
+		return abort(fmt.Errorf("refusing to restart again: the last restart was %s ago (min_reboot_interval=%s); the machine may keep booting an old kernel",
+			time.Since(prev).Round(time.Minute), a.cfg.Kernel.MinRebootInterval))
+	}
+	if err := a.gateHook(ctx, "pre_reboot", a.cfg.Hooks.PreReboot); err != nil {
+		a.setPending(reason + " (pre_reboot hook failed)")
+		return abort(err)
+	}
+	msg := fmt.Sprintf("autopkg: restarting in %s to apply security updates (%s)", a.cfg.Kernel.RebootDelay, reason)
+	slog.Info(msg)
+	if a.cfg.DryRun {
+		return a.run.Run(ctx, nil, name, args...)
+	}
+	_ = a.run.Run(ctx, nil, "/usr/bin/wall", msg)
+	if !a.sleep(a.cfg.Kernel.RebootDelay) {
+		return abort(fmt.Errorf("stopped while waiting to restart"))
+	}
+	a.record(func(s *State) { s.LastReboot, s.RebootPending, s.RebootReason = time.Now(), true, reasonInProgress })
+	a.notify("reboot", "restarting now: "+reason)
+	_ = a.run.Run(ctx, nil, "/usr/bin/sync")
+	if err := a.run.Run(ctx, nil, name, args...); err != nil {
+		a.record(func(s *State) {
+			s.LastReboot, s.RebootPending, s.RebootReason = prev, true, reason+" (restart command failed)"
+		})
+		return abort(fmt.Errorf("%s %v: %w", name, args, err))
+	}
+	// The restart is under way; don't let this process start another cycle.
+	a.sleep(postRebootWait)
+	return nil
 }

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand"
+	"strings"
 	"time"
 )
 
@@ -13,16 +15,23 @@ type App struct {
 	paths Paths
 	run   Runner
 	be    Backend
+	stop  <-chan struct{} // closed when the process is asked to stop; nil = never
 }
 
 func newApp(cfg *Config) (*App, error) {
 	r := execRunner{dry: cfg.DryRun}
-	be, err := detectBackend(cfg.General.Backend, r)
+	be, err := detectBackend(cfg.General.Backend, r, cfg)
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Update.SecurityOnly && be.Name() != "dnf" {
+		slog.Warn("update.security_only is only supported with dnf; ignored for apt")
+	}
 	return &App{cfg: cfg, paths: defaultPaths(), run: r, be: be}, nil
 }
+
+// sleep waits d, returning false if the process was asked to stop meanwhile.
+func (a *App) sleep(d time.Duration) bool { return sleepCtx(a.stop, d) }
 
 // record mutates persisted state, except in dry-run mode.
 func (a *App) record(fn func(*State)) {
@@ -34,54 +43,198 @@ func (a *App) record(fn func(*State)) {
 	}
 }
 
-// runUpdate is one full cycle. Caller must hold the run lock.
-// Order: refresh metadata, apply holds, queued tasks, upgrade, restart
-// services, kernel. Nothing after a failed upgrade runs: we never reboot or
-// restart things on top of a half-upgraded system.
-func (a *App) runUpdate(ctx context.Context) error {
-	slog.Info("update cycle starting", "backend", a.be.Name(), "dry_run", a.cfg.DryRun)
-	a.record(func(s *State) { s.LastRun = time.Now() })
+// RunOpts tune a single manual cycle.
+type RunOpts struct {
+	Force      bool // ignore safety.max_removals / max_upgrades
+	NoServices bool // skip service restarts
+	NoKernel   bool // skip the kernel/reboot step
+}
 
-	fail := func(err error) error {
-		a.record(func(s *State) { s.LastError = err.Error() })
+type cycleReport struct {
+	upgrades, removals, tasks int
+	restarted                 []string
+	notifiedText              string // failure text already reported for this cycle
+}
+
+func (a *App) newJitter() int64 {
+	if a.cfg.Update.Jitter <= 0 {
+		return 0
+	}
+	return rand.Int63n(int64(a.cfg.Update.Jitter))
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "..."
+	}
+	return s
+}
+
+// commit stores the outcome of the cycle (idempotent per cycle start time).
+func (a *App) commit(start time.Time, rep *cycleReport, err error) {
+	a.record(func(s *State) {
+		e := HistoryEntry{Start: start, End: time.Now(), OK: err == nil, Upgrades: rep.upgrades,
+			Removals: rep.removals, Tasks: rep.tasks, Restarted: rep.restarted}
+		if err != nil {
+			e.Error = truncate(err.Error(), 600)
+			s.LastError = e.Error
+		} else {
+			s.LastError = ""
+			s.LastSuccess = e.End
+		}
+		replaced := false
+		for i := range s.History {
+			if s.History[i].Start.Equal(start) {
+				s.History[i], replaced = e, true
+			}
+		}
+		if !replaced {
+			s.History = append(s.History, e)
+		}
+		if len(s.History) > maxHistory {
+			s.History = s.History[len(s.History)-maxHistory:]
+		}
+	})
+}
+
+// failAndNotify records a failed cycle and reports it, unless it is the same
+// failure as the previous cycle's (a persistent problem retried every hour
+// should not page anyone every hour).
+func (a *App) failAndNotify(start time.Time, rep *cycleReport, err error) {
+	var prev string
+	if st, lerr := a.paths.loadState(); lerr == nil {
+		prev = st.LastError
+	}
+	a.commit(start, rep, err)
+	rep.notifiedText = err.Error()
+	if truncate(err.Error(), 600) == prev {
+		slog.Info("same failure as the previous cycle; not notifying again")
+		return
+	}
+	a.notify("failure", truncate(err.Error(), 800))
+}
+
+// runUpdate is one full cycle. The caller must hold the run lock.
+func (a *App) runUpdate(ctx context.Context, o RunOpts) error {
+	start := time.Now()
+	rep := &cycleReport{}
+	a.record(func(s *State) { s.LastRun = start; s.JitterNS = a.newJitter() })
+	slog.Info("update cycle starting", "backend", a.be.Name(), "dry_run", a.cfg.DryRun)
+
+	err := a.cycle(ctx, o, rep, start)
+	result := "ok"
+	if err != nil {
+		result = "failed"
 		slog.Error("update cycle failed", "err", err)
+		if err.Error() != rep.notifiedText {
+			a.failAndNotify(start, rep, err)
+		} else {
+			a.commit(start, rep, err)
+		}
+	} else {
+		a.commit(start, rep, nil)
+		slog.Info("update cycle finished", "upgrades", rep.upgrades, "removals", rep.removals, "tasks", rep.tasks)
+		a.notify("success", fmt.Sprintf("update finished: %d upgraded, %d removed, %d tasks run", rep.upgrades, rep.removals, rep.tasks))
+	}
+	if herr := a.runHook(ctx, "post_update", a.cfg.Hooks.PostUpdate, "AUTOPKG_RESULT="+result); herr != nil {
+		slog.Warn("post_update hook failed", "err", herr)
+	}
+	return err
+}
+
+// cycle: preflight, hooks, refresh, holds, tasks, plan, upgrade, cleanup,
+// service restarts, health check, kernel. Anything that fails before the
+// upgrade stops the cycle; a failed upgrade stops everything after it, so we
+// never restart services or reboot on top of a half-upgraded system.
+func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time.Time) error {
+	if err := a.preflight(ctx); err != nil {
+		return fmt.Errorf("preflight: %w", err)
+	}
+	if err := a.gateHook(ctx, "pre_update", a.cfg.Hooks.PreUpdate); err != nil {
 		return err
 	}
 
-	if err := a.be.Refresh(ctx); err != nil {
-		return fail(fmt.Errorf("refreshing package metadata: %w", err))
+	rctx, cancel := context.WithTimeout(ctx, a.cfg.Update.RefreshTimeout)
+	err := a.be.Refresh(rctx)
+	cancel()
+	if err != nil {
+		return fmt.Errorf("refreshing package metadata: %w", err)
 	}
 	if h, ok := a.be.(Holder); ok {
 		if err := a.syncHolds(ctx, h); err != nil {
-			return fail(fmt.Errorf("applying holds: %w", err))
+			return fmt.Errorf("applying holds: %w", err)
 		}
 	}
 
 	var errs []error
-	errs = append(errs, a.runTasks(ctx)...)
+	n, terrs := a.runTasks(ctx)
+	rep.tasks = n
+	errs = append(errs, terrs...)
 
-	if err := a.be.Upgrade(ctx, a.cfg.Update.Hold); err != nil {
-		errs = append(errs, fmt.Errorf("upgrade: %w", err))
-		return fail(errors.Join(errs...))
+	plan, err := a.be.Plan(ctx, a.cfg.Update.Hold)
+	if err != nil {
+		return errors.Join(append(errs, fmt.Errorf("planning the upgrade: %w", err))...)
+	}
+	rep.upgrades, rep.removals = plan.Upgrades, plan.Removals
+	slog.Info("upgrade plan", "upgrades", plan.Upgrades, "new", plan.Installs, "removals", plan.Removals)
+	if !o.Force {
+		if m := a.cfg.Safety.MaxRemovals; m > 0 && plan.Removals > m {
+			return errors.Join(append(errs, fmt.Errorf("refusing to upgrade: it would remove %d packages (safety.max_removals=%d); review with the package manager or run `autopkg update -force`", plan.Removals, m))...)
+		}
+		if m := a.cfg.Safety.MaxUpgrades; m > 0 && plan.Upgrades > m {
+			return errors.Join(append(errs, fmt.Errorf("refusing to upgrade: it would upgrade %d packages (safety.max_upgrades=%d); run `autopkg update -force` to proceed", plan.Upgrades, m))...)
+		}
+	}
+
+	uctx := ctx
+	if t := a.cfg.Update.UpgradeTimeout; t > 0 {
+		var ucancel context.CancelFunc
+		uctx, ucancel = context.WithTimeout(ctx, t)
+		defer ucancel()
+	}
+	if err := a.be.Upgrade(uctx, a.cfg.Update.Hold); err != nil {
+		return errors.Join(append(errs, fmt.Errorf("upgrade: %w", err))...)
 	}
 	if a.cfg.Update.Autoremove {
 		if err := a.be.Autoremove(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("autoremove: %w", err))
 		}
 	}
-	if err := a.restartServices(ctx); err != nil {
-		errs = append(errs, err)
-	}
-	if err := a.handleKernel(ctx); err != nil {
-		errs = append(errs, err)
+	if a.cfg.Update.CleanCache {
+		if err := a.be.CleanCache(ctx); err != nil {
+			slog.Warn("cache clean failed", "err", err)
+		}
 	}
 
-	if err := errors.Join(errs...); err != nil {
-		return fail(err)
+	if !o.NoServices {
+		restarted, err := a.restartServices(ctx)
+		rep.restarted = restarted
+		if err != nil {
+			errs = append(errs, err)
+		}
 	}
-	a.record(func(s *State) { s.LastSuccess = time.Now(); s.LastError = "" })
-	slog.Info("update cycle finished")
-	return nil
+
+	block := ""
+	if err := a.healthCheck(ctx); err != nil {
+		errs = append(errs, err)
+		if a.cfg.Health.AbortRebootOnFailure {
+			block = "post-update health check failed"
+		}
+	}
+
+	if o.NoKernel {
+		return errors.Join(errs...)
+	}
+	// A restart may kill this process, so record the outcome so far first.
+	if pre := errors.Join(errs...); pre != nil {
+		a.failAndNotify(start, rep, pre)
+	} else {
+		a.commit(start, rep, nil)
+	}
+	if err := a.handleKernel(ctx, block); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 func (a *App) syncHolds(ctx context.Context, h Holder) error {
@@ -111,10 +264,12 @@ func (a *App) syncHolds(ctx context.Context, h Holder) error {
 	return nil
 }
 
-func (a *App) runTasks(ctx context.Context) []error {
+var taskActions = map[string]bool{"install": true, "remove": true, "purge": true}
+
+func (a *App) runTasks(ctx context.Context) (int, []error) {
 	st, err := a.paths.loadState()
 	if err != nil {
-		return []error{err}
+		return 0, []error{err}
 	}
 	var todo []Task
 	for _, t := range st.Tasks {
@@ -123,19 +278,29 @@ func (a *App) runTasks(ctx context.Context) []error {
 		}
 	}
 	var errs []error
+	ran := 0
 	for _, t := range todo {
 		slog.Info("running task", "id", t.ID, "action", t.Action, "packages", t.Packages)
-		var err error
-		switch t.Action {
-		case "install":
-			err = a.be.Install(ctx, t.Packages)
-		case "remove":
-			err = a.be.Remove(ctx, t.Packages)
-		default:
-			err = fmt.Errorf("unknown action %q", t.Action)
-		}
+		permanent := false
+		err := a.taskPolicy(t.Action, t.Packages)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("task #%d (%s %v): %w", t.ID, t.Action, t.Packages, err))
+			permanent = true // a policy violation will not fix itself on retry
+		} else {
+			switch t.Action {
+			case "install":
+				err = a.be.Install(ctx, t.Packages)
+			case "remove":
+				err = a.be.Remove(ctx, t.Packages)
+			case "purge":
+				err = a.be.Purge(ctx, t.Packages)
+			default:
+				err, permanent = fmt.Errorf("unknown action %q", t.Action), true
+			}
+		}
+		if err == nil {
+			ran++
+		} else {
+			errs = append(errs, fmt.Errorf("task #%d (%s %s): %w", t.ID, t.Action, strings.Join(t.Packages, " "), err))
 		}
 		max := a.cfg.Tasks.MaxAttempts
 		a.record(func(s *State) {
@@ -146,8 +311,8 @@ func (a *App) runTasks(ctx context.Context) []error {
 						continue // done: drop it
 					}
 					x.Attempts++
-					x.LastError = err.Error()
-					if x.Attempts >= max {
+					x.LastError = truncate(err.Error(), 300)
+					if permanent || x.Attempts >= max {
 						x.Failed = true
 					}
 				}
@@ -156,12 +321,18 @@ func (a *App) runTasks(ctx context.Context) []error {
 			s.Tasks = kept
 		})
 	}
-	return errs
+	return ran, errs
 }
 
 // queueTask validates and appends a task.
 func (a *App) queueTask(action string, pkgs []string) (int, error) {
+	if !taskActions[action] {
+		return 0, fmt.Errorf("unknown action %q", action)
+	}
 	if err := validPackages(pkgs); err != nil {
+		return 0, err
+	}
+	if err := a.taskPolicy(action, pkgs); err != nil {
 		return 0, err
 	}
 	id := 0

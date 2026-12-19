@@ -2,11 +2,29 @@ package main
 
 import (
 	"fmt"
+	"log/syslog"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 )
+
+// audit writes to the system log (journald picks it up), so blocked or raw
+// package manager attempts leave a trace even though the shim is not a daemon.
+func audit(msg string) {
+	if w, err := syslog.New(syslog.LOG_WARNING|syslog.LOG_AUTH, "autopkg"); err == nil {
+		defer w.Close()
+		_ = w.Warning(msg)
+	}
+}
+
+func whoAmI() string {
+	u := fmt.Sprintf("uid=%d", os.Getuid())
+	if s := os.Getenv("SUDO_USER"); s != "" {
+		u += " sudo_user=" + s
+	}
+	return u
+}
 
 // The shim is what /usr/local/bin/{apt,apt-get,dnf,yum} (symlinks to autopkg)
 // run. It is advisory: /usr/bin/apt still works if called by absolute path.
@@ -101,20 +119,25 @@ func shimMain(tool string, args []string, cfg *Config) int {
 
 	// Optionally turn simple install/remove into queued tasks.
 	if cfg.Shim.AutoQueue {
-		action := map[string]string{"install": "install", "remove": "remove", "purge": "remove", "erase": "remove"}[call.sub]
+		action := map[string]string{"install": "install", "remove": "remove", "purge": "purge", "erase": "remove"}[call.sub]
 		if action != "" && validPackages(call.rest) == nil {
 			app := &App{cfg: cfg, paths: defaultPaths()}
-			if id, err := app.queueTask(action, call.rest); err == nil {
+			id, err := app.queueTask(action, call.rest)
+			if err == nil {
+				audit(fmt.Sprintf("queued via shim: %s %s (%s)", action, strings.Join(call.rest, " "), whoAmI()))
 				fmt.Fprintf(os.Stderr, "autopkg: queued task #%d (%s %s); it runs at the next update cycle\n",
 					id, action, strings.Join(call.rest, " "))
 				return 0
-			} else {
-				fmt.Fprintf(os.Stderr, "autopkg: could not queue: %v\n", err)
 			}
+			fmt.Fprintf(os.Stderr, "autopkg: could not queue: %v\n", err)
 		}
 	}
 
 	name := filepath.Base(real)
+	audit(fmt.Sprintf("blocked: %s %s (%s)", name, strings.Join(args, " "), whoAmI()))
+	if cfg.Shim.Message != "" {
+		fmt.Fprintln(os.Stderr, cfg.Shim.Message)
+	}
 	fmt.Fprintf(os.Stderr, `autopkg: direct '%s %s' is disabled on this host (updates are managed automatically).
 
   queue a change for the next update run:   autopkg install <pkg...>   |   autopkg remove <pkg...>

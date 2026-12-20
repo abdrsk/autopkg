@@ -30,7 +30,7 @@ func parseDuration(s string) (time.Duration, error) {
 	s = strings.TrimSpace(s)
 	if n := len(s); n > 1 && (s[n-1] == 'd' || s[n-1] == 'w') {
 		v, err := strconv.Atoi(s[:n-1])
-		if err != nil || v < 0 {
+		if err != nil || v < 0 || v > 36500 { // 100 years; larger values would overflow
 			return 0, fmt.Errorf("bad duration %q", s)
 		}
 		unit := 24 * time.Hour
@@ -156,3 +156,32 @@ func sleepCtx(ctxDone <-chan struct{}, d time.Duration) bool {
 		return false
 	}
 }
+
+// sanitizeText makes arbitrary command output safe to put in an environment
+// variable or a notification: valid UTF-8, no NUL or other control characters
+// (a NUL would make exec fail and the notification would silently vanish).
+func sanitizeText(s string) string {
+	s = strings.ToValidUTF8(s, "?")
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// clockSane is false while the system clock is obviously unset (before the
+// first NTP sync a machine may believe it is 1970); scheduling decisions made
+// on such a clock would be wrong in both directions.
+var minSaneClock = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+
+func clockSane(now time.Time) bool { return now.After(minSaneClock) }
+
+const clockSlack = 5 * time.Minute
+
+// inFuture reports a timestamp that cannot be right (the clock was wrong when
+// it was recorded).
+func inFuture(t, now time.Time) bool { return !t.IsZero() && t.After(now.Add(clockSlack)) }

@@ -41,18 +41,85 @@ func checkFree(p string, minMB int) error {
 	return nil
 }
 
-// preflight runs the cheap checks that must pass before touching packages.
-func (a *App) preflight(ctx context.Context) error {
-	if err := checkFree(a.paths.VarDir, a.cfg.Safety.MinFreeVarMB); err != nil {
-		return err
-	}
-	if err := checkFree(a.paths.Boot, a.cfg.Safety.MinFreeBootMB); err != nil {
-		return err
-	}
-	if pf, ok := a.be.(Preflighter); ok {
-		if err := pf.Preflight(ctx, a.cfg.Safety.AutoRepair); err != nil {
+// ensureSpace checks free space and, if it is short, tries to make some before
+// giving up: otherwise a /boot full of old kernels would block every update,
+// including the one that could clean it up.
+func (a *App) ensureSpace(ctx context.Context) error {
+	check := func() error {
+		if err := checkFree(a.paths.VarDir, a.cfg.Safety.MinFreeVarMB); err != nil {
 			return err
 		}
+		return checkFree(a.paths.Boot, a.cfg.Safety.MinFreeBootMB)
+	}
+	err := check()
+	if err == nil || !a.cfg.Safety.AutoCleanup {
+		return err
+	}
+	slog.Warn("low disk space; trying to free some", "problem", err)
+	if cerr := a.be.CleanCache(ctx); cerr != nil {
+		slog.Warn("cache clean failed", "err", cerr)
+	}
+	if err = check(); err == nil {
+		return nil
+	}
+	if aerr := a.be.Autoremove(ctx); aerr != nil {
+		slog.Warn("autoremove failed", "err", aerr)
+	}
+	return check()
+}
+
+// preflight runs the checks that must pass before touching packages.
+func (a *App) preflight(ctx context.Context) error {
+	if err := a.ensureSpace(ctx); err != nil {
+		return err
+	}
+	pf, ok := a.be.(Preflighter)
+	if !ok {
+		return nil
+	}
+	broken, err := pf.Preflight(ctx, a.cfg.Safety.AutoRepair)
+	if err != nil {
+		return err
+	}
+	a.trackBroken(broken)
+	if len(broken) == 0 {
+		return nil
+	}
+	if core := a.protectedAmong(broken); len(core) > 0 {
+		return fmt.Errorf("core package(s) are half-configured and must be fixed by hand before anything else is upgraded on top of them: %s (try `dpkg --configure -a`)", strings.Join(core, ", "))
+	}
+	if len(broken) > maxQuarantinePerCycle {
+		return fmt.Errorf("%d packages are half-configured (%s ...): the package database needs attention (`dpkg --audit`)", len(broken), strings.Join(broken[:maxQuarantinePerCycle], ", "))
+	}
+	slog.Warn("continuing despite half-configured package(s); they are flagged in `autopkg status`", "packages", broken)
+	return nil
+}
+
+// guardChange simulates an install/remove first and refuses it if it would
+// take protected packages (or very many packages) down with it.
+func (a *App) guardChange(ctx context.Context, action string, pkgs []string) error {
+	plan, err := a.be.PlanChange(ctx, action, pkgs)
+	if err != nil {
+		return fmt.Errorf("simulating %s %s: %w", action, strings.Join(pkgs, " "), err)
+	}
+	if !plan.Known {
+		return nil
+	}
+	removing := action != "install"
+	for _, n := range plan.RemovedNames {
+		if removing && contains(pkgs, n) {
+			continue
+		}
+		if matchGlobs(a.cfg.Tasks.Protected, n) {
+			return fmt.Errorf("it would also remove protected package %q", n)
+		}
+	}
+	extra := plan.Removals
+	if removing {
+		extra -= len(pkgs)
+	}
+	if m := a.cfg.Safety.MaxRemovals; m > 0 && extra > m {
+		return fmt.Errorf("it would remove %d other packages (safety.max_removals=%d)", extra, m)
 	}
 	return nil
 }

@@ -200,8 +200,14 @@ func (a *App) kernelReady(ctx context.Context, ver string) error {
 		}
 	}
 	if pf, ok := a.be.(Preflighter); ok {
-		if err := pf.Preflight(ctx, false); err != nil {
-			return fmt.Errorf("package database not clean: %w", err)
+		broken, err := pf.Preflight(ctx, false)
+		if err != nil {
+			return fmt.Errorf("cannot check the package database: %w", err)
+		}
+		// An unrelated half-configured package is no reason to skip a security
+		// restart; a broken kernel, bootloader or core library is.
+		if core := a.protectedAmong(broken); len(core) > 0 {
+			return fmt.Errorf("core package(s) are half-configured: %s", strings.Join(core, ", "))
 		}
 	}
 	return nil
@@ -244,6 +250,20 @@ func fullRebootDue(cfg *Config, st *State, now time.Time) (bool, string) {
 	return true, fmt.Sprintf("full reboot due: last one was %s ago (kernel.full_reboot_every=%s)", age.Round(time.Hour), every)
 }
 
+// checkRestartHappened notices a restart we asked for that never took place
+// (the command returned success but the machine kept running).
+func (a *App) checkRestartHappened() {
+	st, err := a.paths.loadState()
+	id := bootIDFn()
+	if err != nil || id == "" || st.RebootReason != reasonInProgress || st.RestartBootID == "" || st.RestartBootID != id {
+		return
+	}
+	a.record(func(s *State) {
+		s.RebootPending, s.RebootReason, s.RestartMode, s.RestartBootID = true, "a restart was requested but the machine did not restart", "", ""
+	})
+	a.notify("failure", "a restart was requested but the machine did not restart (inhibited? hung shutdown?)")
+}
+
 // setPending records a pending restart, notifying only when it changes.
 func (a *App) setPending(reason string) {
 	st, _ := a.paths.loadState()
@@ -263,6 +283,8 @@ func (a *App) clearPending() {
 // blockReason, if set, vetoes any restart (live patching is still allowed).
 func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 	a.noteBoot()
+	a.record(func(s *State) { sanitizeState(s, time.Now()) })
+	a.checkRestartHappened()
 	running := kernelRelease()
 	newest := newestKernel(a.paths.Boot, running)
 	stale := newest != "" && versionCompare(newest, running) > 0
@@ -425,6 +447,9 @@ func (a *App) doReboot(ctx context.Context, reason string, undo func(), name str
 	if st != nil {
 		prev = st.LastReboot
 	}
+	if inFuture(prev, time.Now()) {
+		prev = time.Time{} // recorded with a wrong clock: not evidence of a recent restart
+	}
 	if !prev.IsZero() && time.Since(prev) < a.cfg.Kernel.MinRebootInterval {
 		a.setPending("restart loop guard")
 		return abort(fmt.Errorf("refusing to restart again: the last restart was %s ago (min_reboot_interval=%s); the machine may keep booting an old kernel",
@@ -447,14 +472,17 @@ func (a *App) doReboot(ctx context.Context, reason string, undo func(), name str
 	if len(args) > 0 && args[0] == "kexec" {
 		mode = "kexec"
 	}
+	bootID := bootIDFn()
 	a.record(func(s *State) {
 		s.LastReboot, s.RebootPending, s.RebootReason, s.RestartMode = time.Now(), true, reasonInProgress, mode
+		s.RestartBootID = bootID
 	})
 	a.notify("reboot", "restarting now: "+reason)
 	_ = a.run.Run(ctx, nil, "/usr/bin/sync")
 	if err := a.run.Run(ctx, nil, name, args...); err != nil {
 		a.record(func(s *State) {
 			s.LastReboot, s.RebootPending, s.RebootReason = prev, true, reason+" (restart command failed)"
+			s.RestartMode, s.RestartBootID = "", "" // we are still on the same boot, and nobody told the machine to restart
 		})
 		return abort(fmt.Errorf("%s %v: %w", name, args, err))
 	}

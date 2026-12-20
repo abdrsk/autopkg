@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 )
@@ -12,6 +14,11 @@ import (
 // nextRun computes when the next update is due, from the wall clock.
 func nextRun(cfg *Config, st *State, started, now time.Time) time.Time {
 	hasAnchor := cfg.Update.RunAt != "" && cfg.Update.Interval >= 24*time.Hour
+	if inFuture(st.LastRun, now) { // recorded with a wrong clock: treat as "never ran"
+		cp := *st
+		cp.LastRun = time.Time{}
+		st = &cp
+	}
 	if st.LastRun.IsZero() {
 		if hasAnchor {
 			h, m, _ := parseClock(cfg.Update.RunAt)
@@ -25,7 +32,11 @@ func nextRun(cfg *Config, st *State, started, now time.Time) time.Time {
 	}
 	jitter := time.Duration(st.JitterNS)
 	if st.LastError != "" {
-		return st.LastRun.Add(cfg.Update.RetryInterval)
+		retry := cfg.Update.RetryInterval
+		if st.LastTransient && retry > transientRetry {
+			retry = transientRetry // network blips and busy locks deserve a quick second look
+		}
+		return st.LastRun.Add(retry)
 	}
 	if hasAnchor {
 		h, m, _ := parseClock(cfg.Update.RunAt)
@@ -48,7 +59,14 @@ func updateAllowed(cfg *Config, now time.Time) bool {
 	return err == nil && ok
 }
 
-const kernelRetryEvery = 5 * time.Minute
+const (
+	kernelRetryEvery = 5 * time.Minute
+	transientRetry   = 15 * time.Minute
+	// minCycleGap bounds how often the daemon starts a cycle no matter what the
+	// state file says: if the state cannot be written (disk full, read-only /var)
+	// the schedule would otherwise think a cycle is always due.
+	minCycleGap = 5 * time.Minute
+)
 
 // daemon wakes every 30s. It never interrupts a running package operation:
 // on SIGTERM it finishes the current cycle first (see TimeoutStopSec in the
@@ -74,23 +92,44 @@ func daemon(cfgPath string, initial *Config) error {
 	app.noteBoot()
 	slog.Info("daemon started", "backend", app.be.Name(), "interval", app.cfg.Update.Interval, "config", cfgPath)
 
+	var lastCycleStart, lastClockWarn time.Time
 	check := func() {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.Error("internal error in daemon tick (recovered; the daemon keeps running)", "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+			}
+		}()
+		now := time.Now()
+		if !clockSane(now) {
+			if now.Sub(lastClockWarn) > time.Hour {
+				slog.Warn("the system clock looks unset (before 2024); waiting for time synchronisation before scheduling anything", "now", now)
+				lastClockWarn = now
+			}
+			return
+		}
 		st, err := app.paths.loadState()
 		if err != nil {
 			slog.Error("state unreadable", "err", err)
 			return
 		}
-		now := time.Now()
+		if sanitizeState(st, now) {
+			slog.Warn("repaired timestamps that were recorded with a wrong clock")
+			app.record(func(s *State) { sanitizeState(s, now) })
+		}
 		if st.paused(now) {
 			slog.Debug("paused", "until", st.PausedUntil)
 			return
 		}
 		due := !nextRun(app.cfg, st, started, now).After(now)
-		cameBack := st.RebootPending && st.RebootReason == reasonInProgress
+		cameBack := st.RebootPending && st.RebootReason == reasonInProgress && (bootIDFn() == "" || st.RestartBootID != bootIDFn())
 		fullDue, _ := fullRebootDue(app.cfg, st, now)
 		kernelDue := (st.RebootPending || fullDue) && (cameBack || now.Sub(lastKernelTry) >= kernelRetryEvery)
 		if due && !updateAllowed(app.cfg, now) {
 			slog.Debug("update due but outside update.window / update.days")
+			due = false
+		}
+		if due && now.Sub(lastCycleStart) < minCycleGap {
+			slog.Debug("update due, but one was started moments ago; waiting")
 			due = false
 		}
 		if !due && !kernelDue {
@@ -104,6 +143,7 @@ func daemon(cfgPath string, initial *Config) error {
 		defer lock.release()
 		ctx := context.Background()
 		if due {
+			lastCycleStart = now
 			_ = app.runUpdate(ctx, RunOpts{}) // errors are logged, recorded and notified
 			return
 		}

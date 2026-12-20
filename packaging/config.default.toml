@@ -60,6 +60,10 @@ max_removals = 25           # abort if the upgrade would REMOVE more packages th
 max_upgrades = 0            # abort if it would upgrade more than this (0 = off)
 auto_repair = true          # apt: run `dpkg --configure -a` if an earlier run was interrupted
 abort_on_hook_failure = true  # a failing pre_update / pre_reboot hook stops the operation
+auto_cleanup = true         # /var or /boot too full: free the package cache, then run autoremove (old kernels), before giving up
+quarantine = true           # a package that FAILS to install/configure is held back so the rest of the system still updates
+quarantine_retry = "3d"     # first retry after this long; doubles with each repeated failure (max 30d)
+stuck_after = "3d"          # flag a package that stays upgradable this long after upgrades "succeeded"
 
 # --------------------------------------------------------------------------
 # Hooks: absolute path + arguments. They receive AUTOPKG_PHASE and AUTOPKG_BACKEND
@@ -127,7 +131,8 @@ max_age = "0s"              # 0 = rely on live patches for good.  example: "30d"
 # --------------------------------------------------------------------------
 # Tell somebody. Identical repeated failures are reported once, not every retry.
 [notify]
-on = ["failure", "reboot"]  # events: failure | success | reboot | pending
+on = ["failure", "reboot", "attention"]  # events: failure | success | reboot | pending | attention
+                            #   attention = a package refuses to update / is quarantined / is half-configured, a repository is unreachable
 command = ""                # gets AUTOPKG_EVENT, AUTOPKG_MESSAGE, AUTOPKG_HOST.  example: "/usr/local/lib/autopkg/hooks/notify-mail.sh"
 webhook_url = ""            # POSTs {"event","host","message","time"} as JSON.    example: "https://chat.example.org/hooks/abc"
 

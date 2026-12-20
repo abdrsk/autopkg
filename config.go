@@ -47,6 +47,10 @@ type Config struct {
 		MaxUpgrades       int // abort if an upgrade would touch more packages than this (0 = off)
 		AutoRepair        bool
 		AbortOnHookFailed bool
+		AutoCleanup       bool          // free space (cache, old kernels) when /var or /boot is too full
+		Quarantine        bool          // hold back packages that fail to install so the rest still updates
+		QuarantineRetry   time.Duration // first retry delay; doubles with each repeated failure, capped at 30d
+		StuckAfter        time.Duration // flag a package that stays upgradable this long after upgrades
 	}
 	Hooks struct {
 		PreUpdate  string
@@ -118,6 +122,10 @@ func defaultConfig() *Config {
 	c.Safety.MaxRemovals = 25
 	c.Safety.AutoRepair = true
 	c.Safety.AbortOnHookFailed = true
+	c.Safety.AutoCleanup = true
+	c.Safety.Quarantine = true
+	c.Safety.QuarantineRetry = 3 * 24 * time.Hour
+	c.Safety.StuckAfter = 3 * 24 * time.Hour
 	c.Hooks.Timeout = 10 * time.Minute
 	c.Services.Restart = true
 	c.Services.Blacklist = []string{
@@ -134,7 +142,7 @@ func defaultConfig() *Config {
 	c.Kernel.MinRebootInterval = 6 * time.Hour
 	c.Kernel.RebootIfRequired = true
 	c.Kernel.Livepatch.Sources = []string{"repo", "vendor"}
-	c.Notify.On = []string{"failure", "reboot"}
+	c.Notify.On = []string{"failure", "reboot", "attention"}
 	c.Shim.AllowReadonly = true
 	c.Shim.Mode = "block"
 	c.Shim.LockWait = 30 * time.Minute
@@ -332,6 +340,10 @@ func (d *decoder) decode(c *Config, doc map[string]any) {
 	d.integer(sf, "safety", "max_upgrades", &c.Safety.MaxUpgrades)
 	d.boolean(sf, "safety", "auto_repair", &c.Safety.AutoRepair)
 	d.boolean(sf, "safety", "abort_on_hook_failure", &c.Safety.AbortOnHookFailed)
+	d.boolean(sf, "safety", "auto_cleanup", &c.Safety.AutoCleanup)
+	d.boolean(sf, "safety", "quarantine", &c.Safety.Quarantine)
+	d.dur(sf, "safety", "quarantine_retry", &c.Safety.QuarantineRetry)
+	d.dur(sf, "safety", "stuck_after", &c.Safety.StuckAfter)
 	d.leftovers("safety", sf)
 
 	h := d.table(doc, "hooks")
@@ -491,6 +503,12 @@ func (c *Config) validate() []string {
 			add("health.services: bad unit name %q", s)
 		}
 	}
+	if c.Safety.QuarantineRetry < time.Hour {
+		add("safety.quarantine_retry must be at least 1h")
+	}
+	if c.Safety.StuckAfter < time.Hour {
+		add("safety.stuck_after must be at least 1h")
+	}
 	if c.Hooks.Timeout < time.Second {
 		add("hooks.timeout must be at least 1s")
 	}
@@ -531,9 +549,9 @@ func (c *Config) validate() []string {
 	}
 	for _, ev := range c.Notify.On {
 		switch ev {
-		case "failure", "success", "reboot", "pending":
+		case "failure", "success", "reboot", "pending", "attention":
 		default:
-			add("notify.on: unknown event %q (failure, success, reboot, pending)", ev)
+			add("notify.on: unknown event %q (failure, success, reboot, pending, attention)", ev)
 		}
 	}
 	if c.Notify.WebhookURL != "" {

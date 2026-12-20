@@ -106,7 +106,19 @@ func (a *App) doctor(ctx context.Context) int {
 			add("warn", "autopkg is PAUSED until %s", st.PausedUntil.Local().Format("2006-01-02 15:04"))
 		}
 		if st.LastError != "" {
-			add("warn", "last update cycle failed: %s", truncate(st.LastError, 200))
+			add("warn", "last update cycle failed (%d in a row): %s", st.FailStreak, truncate(st.LastError, 200))
+		}
+		for _, b := range st.Broken {
+			add("warn", "package %s is half-configured (since %s): fix it by hand, see `dpkg --audit`", b.Name, b.FirstSeen.Local().Format("2006-01-02"))
+		}
+		for _, q := range st.Quarantine {
+			add("warn", "package %s is in quarantine (failed %dx, retry %s): %s", q.Name, q.Failures, q.RetryAt.Local().Format("2006-01-02"), truncate(q.Reason, 120))
+		}
+		for _, s := range st.Stuck {
+			add("warn", "package %s has not updated for %s although updates are available", s.Name, time.Since(s.FirstSeen).Round(time.Hour))
+		}
+		for _, w := range st.RepoWarnings {
+			add("warn", "repository problem: %s", w)
 		}
 		failed := 0
 		for _, t := range st.Tasks {

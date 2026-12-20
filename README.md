@@ -1,9 +1,9 @@
-# autopkg 0.4.0
+# autopkg 0.5.0
 
-> [!CAUTION]
-> This app was made by claude, i didnt read the code. It does work tho i guess.
-
-> [!NOTE]
+> [!CAUTION] 
+> This app was made by claude, i didnt read the code. It does work tho i guess. 
+  
+> [!NOTE] 
 > No money or goods were given to big tech while devoloping this project (i used the free version of claude)
 
 A Go wrapper around **apt** and **dnf** that keeps a server patched without anyone touching the package manager. Single static binary, standard library only.
@@ -13,12 +13,12 @@ A Go wrapper around **apt** and **dnf** that keeps a server patched without anyo
 - Task queue (install / remove / purge) applied during each update; also drivable by hand
 - Restarts services that run outdated libraries (blacklist / include list), verifies they come back
 - Kernel: **live patch (from the distro repos, a vendor client, or your own command) → kexec → reboot**, with window, delay, loop guard; optional **periodic full reboot** (`kernel.full_reboot_every`) so kexec doesn't skip firmware forever
-- Fail-safes: disk-space and dpkg-state preflight, plan limits, hooks (snapshots), health checks, notifications
+- Fail-safes: disk-space and dpkg-state preflight (with self-cleaning), plan limits, hooks (snapshots), health checks, notifications, **quarantine of packages that refuse to install** so the rest still updates, flags for packages that won't update or are half-configured, recovery from corrupt state, wrong clocks, panics and temporary network failures (see docs/configuration.md, "When packages refuse to update")
 
 ## Install
 
 ```sh
-unzip autopkg-0.4.0.zip && cd autopkg
+unzip autopkg-0.5.0.zip && cd autopkg
 sudo ./install.sh --disable-competitors      # add --enable to start the service immediately
 sudo $EDITOR /etc/autopkg/config.toml        # a fully documented default config is installed
 autopkg check-config
@@ -111,14 +111,17 @@ A live patch fixes the *running* kernel for the CVEs the vendor patched; it does
 
 ## Testing status
 
-`make test` (about 60 tests, also run under `-race`): config/TOML, scheduling and jitter, windows, kernel version and flavor logic, plan parsing (apt, dnf4, dnf5 samples), kpatch naming and `kpatch list` parsing, shim classification, task lifecycle and policy, limits, hooks, health vetoes, service restart verification, every kernel gate, live-patch chain and max-age, notification dedup, locking.
-End to end on Ubuntu 24.04 (apt): queueing, real `install --now`, real upgrade simulation (50 packages parsed), dry-run cycle, doctor, pause/resume, shim, lock contention, daemon start/stop.
-**Not exercised on a real machine:** the dnf backend, `kpatch`/`kcarectl`/`canonical-livepatch` runs, a real kexec/reboot, `needrestart` / `dnf needs-restarting` on live output, the example hooks. Try these in a VM first.
+`make test` (about 100 tests, also run under `-race`): config/TOML, scheduling, jitter, windows, kernel logic and every restart gate, plan parsing (apt, dnf4, dnf5 samples), live-patch chain, shim classification and modes, task policy and simulation guards, limits, hooks, health vetoes, service verification, notification dedup, locking, and the fault paths listed in `docs/configuration.md` ("When packages refuse to update"): quarantine and backoff, stuck and half-configured packages, repository warnings, space self-cleaning, corrupt state, wrong clocks, panics, temporary failures, restarts that never happen, broken pipes and hung grandchildren.
+
+Real runs on Ubuntu 24.04 (apt): queueing, `install --now`, the simulation of 50 pending upgrades, dry-run cycles, doctor, pause/resume, the shim in every mode, lock contention, install/uninstall. **The failure handling was developed against real apt behaviour**: a local repository with a package whose postinst fails showed that dpkg upgrades everything else around it, leaves it half-configured, and that the old preflight would have frozen all updates. autopkg now handles that case end to end (flag, quarantine, continue, recover when the package is fixed); the run is reproduced in the tests with verbatim apt/dpkg output.
+
+**Not exercised on a real machine:** the dnf backend (including its failed-package parsing, which is best effort), `kpatch`/`kcarectl`/`canonical-livepatch` runs, a real kexec/reboot, `needrestart` / `dnf needs-restarting` on live output, the example hooks. Try these in a VM first.
 
 ## Layout
 
 ```
 main.go app.go daemon.go      CLI, update cycle, scheduler
+attention.go                  quarantine, stuck/broken flags, panic recovery, transient failures
 backend.go livepatch.go       apt + dnf, live patch sources
 kernel.go services.go         kernel strategy and gates, service restarts
 safety.go                     preflight, task policy, hooks, notify, health

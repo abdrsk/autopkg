@@ -20,7 +20,7 @@ type App struct {
 }
 
 func newApp(cfg *Config) (*App, error) {
-	r := execRunner{dry: cfg.DryRun}
+	r := &execRunner{dry: cfg.DryRun}
 	be, err := detectBackend(cfg.General.Backend, r, cfg)
 	if err != nil {
 		return nil, err
@@ -54,6 +54,7 @@ type RunOpts struct {
 type cycleReport struct {
 	upgrades, removals, tasks int
 	restarted                 []string
+	quarantined               []string
 	notifiedText              string // failure text already reported for this cycle
 }
 
@@ -73,14 +74,24 @@ func truncate(s string, n int) string {
 
 // commit stores the outcome of the cycle (idempotent per cycle start time).
 func (a *App) commit(start time.Time, rep *cycleReport, err error) {
+	repeat := false // commit() is called twice for one cycle when a restart follows; count it once
+	if st, lerr := a.paths.loadState(); lerr == nil {
+		for _, h := range st.History {
+			repeat = repeat || (h.Start.Equal(start) && !h.OK)
+		}
+	}
 	a.record(func(s *State) {
 		e := HistoryEntry{Start: start, End: time.Now(), OK: err == nil, Upgrades: rep.upgrades,
 			Removals: rep.removals, Tasks: rep.tasks, Restarted: rep.restarted}
 		if err != nil {
 			e.Error = truncate(err.Error(), 600)
 			s.LastError = e.Error
+			s.LastTransient = isTransient(err)
+			if !repeat {
+				s.FailStreak++
+			}
 		} else {
-			s.LastError = ""
+			s.LastError, s.LastTransient, s.FailStreak = "", false, 0
 			s.LastSuccess = e.End
 		}
 		replaced := false
@@ -102,17 +113,25 @@ func (a *App) commit(start time.Time, rep *cycleReport, err error) {
 // failure as the previous cycle's (a persistent problem retried every hour
 // should not page anyone every hour).
 func (a *App) failAndNotify(start time.Time, rep *cycleReport, err error) {
-	var prev string
+	var prevText string
+	streak := 1
 	if st, lerr := a.paths.loadState(); lerr == nil {
-		prev = st.LastError
+		prevText, streak = st.LastError, st.FailStreak+1
 	}
 	a.commit(start, rep, err)
 	rep.notifiedText = err.Error()
-	if truncate(err.Error(), 600) == prev {
+	msg := truncate(sanitizeText(err.Error()), 800)
+	transient := isTransient(err)
+	switch {
+	case transient && streak < 3:
+		slog.Warn("update failed, probably temporarily; will be reported if it keeps failing", "failures_in_a_row", streak)
+	case transient && streak == 3:
+		a.notify("failure", fmt.Sprintf("update has failed %d times in a row: %s", streak, msg))
+	case truncate(err.Error(), 600) == prevText:
 		slog.Info("same failure as the previous cycle; not notifying again")
-		return
+	default:
+		a.notify("failure", msg)
 	}
-	a.notify("failure", truncate(err.Error(), 800))
 }
 
 // runUpdate is one full cycle. The caller must hold the run lock.
@@ -122,7 +141,7 @@ func (a *App) runUpdate(ctx context.Context, o RunOpts) error {
 	a.record(func(s *State) { s.LastRun = start; s.JitterNS = a.newJitter() })
 	slog.Info("update cycle starting", "backend", a.be.Name(), "dry_run", a.cfg.DryRun)
 
-	err := a.cycle(ctx, o, rep, start)
+	err := a.safely("update cycle", func() error { return a.cycle(ctx, o, rep, start) })
 	result := "ok"
 	if err != nil {
 		result = "failed"
@@ -135,7 +154,11 @@ func (a *App) runUpdate(ctx context.Context, o RunOpts) error {
 	} else {
 		a.commit(start, rep, nil)
 		slog.Info("update cycle finished", "upgrades", rep.upgrades, "removals", rep.removals, "tasks", rep.tasks)
-		a.notify("success", fmt.Sprintf("update finished: %d upgraded, %d removed, %d tasks run", rep.upgrades, rep.removals, rep.tasks))
+		msg := fmt.Sprintf("update finished: %d upgraded, %d removed, %d tasks run", rep.upgrades, rep.removals, rep.tasks)
+		if len(rep.quarantined) > 0 {
+			msg += "; quarantined: " + strings.Join(rep.quarantined, ", ")
+		}
+		a.notify("success", msg)
 	}
 	if herr := a.runHook(ctx, "post_update", a.cfg.Hooks.PostUpdate, "AUTOPKG_RESULT="+result); herr != nil {
 		slog.Warn("post_update hook failed", "err", herr)
@@ -156,11 +179,12 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 	}
 
 	rctx, cancel := context.WithTimeout(ctx, a.cfg.Update.RefreshTimeout)
-	err := a.be.Refresh(rctx)
+	warns, err := a.be.Refresh(rctx)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("refreshing package metadata: %w", err)
 	}
+	a.trackRepoWarnings(warns)
 	if h, ok := a.be.(Holder); ok {
 		if err := a.syncHolds(ctx, h); err != nil {
 			return fmt.Errorf("applying holds: %w", err)
@@ -172,7 +196,7 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 	rep.tasks = n
 	errs = append(errs, terrs...)
 
-	plan, err := a.be.Plan(ctx, a.cfg.Update.Hold)
+	plan, err := a.be.Plan(ctx, a.effectiveHold())
 	if err != nil {
 		return errors.Join(append(errs, fmt.Errorf("planning the upgrade: %w", err))...)
 	}
@@ -193,9 +217,11 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 		uctx, ucancel = context.WithTimeout(ctx, t)
 		defer ucancel()
 	}
-	if err := a.be.Upgrade(uctx, a.cfg.Update.Hold); err != nil {
+	if err := a.upgradeStep(ctx, uctx, rep); err != nil {
 		return errors.Join(append(errs, fmt.Errorf("upgrade: %w", err))...)
 	}
+	a.afterUpgrade(ctx)
+	a.recheckBroken(ctx)
 	if a.cfg.Update.Autoremove {
 		if err := a.be.Autoremove(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("autoremove: %w", err))
@@ -243,14 +269,15 @@ func (a *App) syncHolds(ctx context.Context, h Holder) error {
 	if err != nil {
 		return err
 	}
+	want := a.effectiveHold()
 	var add, drop []string
-	for _, p := range a.cfg.Update.Hold {
+	for _, p := range want {
 		if !contains(st.Held, p) {
 			add = append(add, p)
 		}
 	}
 	for _, p := range st.Held {
-		if !contains(a.cfg.Update.Hold, p) {
+		if !contains(want, p) {
 			drop = append(drop, p)
 		}
 	}
@@ -260,8 +287,7 @@ func (a *App) syncHolds(ctx context.Context, h Holder) error {
 	if err := h.SetHolds(ctx, add, drop); err != nil {
 		return err
 	}
-	held := append([]string(nil), a.cfg.Update.Hold...)
-	a.record(func(s *State) { s.Held = held })
+	a.record(func(s *State) { s.Held = want })
 	return nil
 }
 
@@ -286,7 +312,7 @@ func (a *App) runTasks(ctx context.Context) (int, []error) {
 		err := a.taskPolicy(t.Action, t.Packages)
 		if err != nil {
 			permanent = true // a policy violation will not fix itself on retry
-		} else {
+		} else if err = a.guardChange(ctx, t.Action, t.Packages); err == nil {
 			switch t.Action {
 			case "install":
 				err = a.be.Install(ctx, t.Packages)
@@ -395,10 +421,13 @@ func (a *App) changeNow(ctx context.Context, action string, pkgs []string, o now
 		return fmt.Errorf("preflight: %w", err)
 	}
 	rctx, cancel := context.WithTimeout(ctx, a.cfg.Update.RefreshTimeout)
-	err = a.be.Refresh(rctx)
+	_, err = a.be.Refresh(rctx)
 	cancel()
 	if err != nil {
 		return fmt.Errorf("refreshing package metadata: %w", err)
+	}
+	if err := a.guardChange(ctx, action, pkgs); err != nil {
+		return fmt.Errorf("refusing to %s %s: %w", action, strings.Join(pkgs, " "), err)
 	}
 
 	slog.Warn("package change via autopkg", "action", action, "packages", pkgs, "uid", os.Getuid(), "sudo_user", os.Getenv("SUDO_USER"))

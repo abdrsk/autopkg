@@ -224,7 +224,7 @@ func shimRunNow(tool string, d shimDecision, cfg *Config) int {
 		fmt.Fprintln(os.Stderr, "autopkg: changing packages needs root (use sudo)")
 		return 1
 	}
-	r := execRunner{}
+	r := &execRunner{}
 	be, err := detectBackend(backendFor(tool), r, cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "autopkg:", err)

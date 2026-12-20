@@ -27,12 +27,23 @@ type fakeRunner struct {
 	capture map[string]string   // "name args" -> stdout
 	exit    map[string]int      // "name args" -> exit code
 	seq     map[string][]string // consumed one by one before falling back to capture
+	tail    string              // what LastTail returns (output of the "last command")
+	runOut  map[string]string   // "name args" substring -> output attached to a failing Run
 }
+
+func (f *fakeRunner) LastTail() string { return f.tail }
 
 func (f *fakeRunner) Run(_ context.Context, env []string, name string, args ...string) error {
 	f.calls = append(f.calls, call{name, args, env})
-	if f.failOn != "" && strings.Contains(name+" "+strings.Join(args, " "), f.failOn) {
-		return errors.New("simulated failure")
+	line := name + " " + strings.Join(args, " ")
+	if f.failOn != "" && strings.Contains(line, f.failOn) {
+		out := ""
+		for k, v := range f.runOut {
+			if strings.Contains(line, k) {
+				out = v
+			}
+		}
+		return &CmdError{Cmd: line, Err: errors.New("simulated failure"), Tail: out}
 	}
 	return nil
 }
@@ -64,13 +75,38 @@ type stubBackend struct {
 	reboot    bool
 	services  []string
 	repoLP    func() (bool, error) // nil = backend has no repo live patching
+
+	refreshWarn []string
+	failed      []string // what FailedPackages reports
+	pending     []string // what Pending reports
+	pendingErr  error
+	changePlan  Plan // what PlanChange reports
+	changeErr   error
+	upgradeFn   func(n int) error // overrides upgradeEr: called with the 1-based call count
+	upgrades    int
 }
+
+func (s *stubBackend) PlanChange(context.Context, string, []string) (Plan, error) {
+	if s.changeErr != nil {
+		return Plan{}, s.changeErr
+	}
+	p := s.changePlan
+	p.Known = true
+	return p, nil
+}
+func (s *stubBackend) Pending(context.Context, []string) ([]string, error) {
+	return s.pending, s.pendingErr
+}
+func (s *stubBackend) FailedPackages(error) []string { return s.failed }
 
 func (s *stubBackend) log(x string) {
 	s.r.calls = append(s.r.calls, call{name: "stub", args: []string{x}})
 }
-func (s *stubBackend) Name() string                                 { return "stub" }
-func (s *stubBackend) Refresh(context.Context) error                { s.log("refresh"); return nil }
+func (s *stubBackend) Name() string { return "stub" }
+func (s *stubBackend) Refresh(context.Context) ([]string, error) {
+	s.log("refresh")
+	return s.refreshWarn, nil
+}
 func (s *stubBackend) Plan(context.Context, []string) (Plan, error) { return s.plan, s.planErr }
 func (s *stubBackend) Install(_ context.Context, p []string) error {
 	s.log("install " + strings.Join(p, " "))
@@ -90,6 +126,10 @@ func (s *stubBackend) RebootRequired(context.Context) (bool, error)        { ret
 func (s *stubBackend) ServicesToRestart(context.Context) ([]string, error) { return s.services, nil }
 func (s *stubBackend) Upgrade(context.Context, []string) error {
 	s.log("upgrade")
+	s.upgrades++
+	if s.upgradeFn != nil {
+		return s.upgradeFn(s.upgrades)
+	}
 	return s.upgradeEr
 }
 
@@ -507,18 +547,35 @@ func TestAptHoldsTolerateMissingPackage(t *testing.T) {
 	}
 }
 
-func TestAptPreflight(t *testing.T) {
+// Real `dpkg --audit` output, captured in a sandbox with a package whose postinst fails.
+const auditSample = "The following packages are only half configured, probably due to problems\nconfiguring them the first time.  The configuration should be retried using\ndpkg --configure <package> or the configure menu option in dselect:\n badpkg               test pkg\n\n"
+
+func TestAptPreflightToleratesABrokenPackage(t *testing.T) {
 	f := &fakeRunner{capture: map[string]string{}}
 	a := &aptBackend{f, defaultConfig()}
-	if err := a.Preflight(context.Background(), true); err != nil {
-		t.Fatal(err)
+	if broken, err := a.Preflight(context.Background(), true); err != nil || len(broken) != 0 {
+		t.Fatalf("clean system: %v %v", broken, err)
 	}
-	f.capture[dpkgBin+" --audit"] = "The following packages are only half configured:\n foo\n"
-	if err := a.Preflight(context.Background(), false); err == nil {
-		t.Error("audit problems must fail without repair")
+	f.capture[dpkgBin+" --audit"] = auditSample
+	broken, err := a.Preflight(context.Background(), false)
+	if err != nil || !reflect.DeepEqual(broken, []string{"badpkg"}) || f.called("--configure") {
+		t.Fatalf("no repair requested: %v %v %v", broken, err, f.calls)
 	}
-	if err := a.Preflight(context.Background(), true); err == nil || !f.called("dpkg --configure -a") {
-		t.Errorf("repair should run dpkg --configure -a and then fail, as the audit stays dirty: %v", err)
+	// repair is attempted, FAILS (the postinst still blows up), and that is not an error
+	f.failOn = "dpkg --configure -a"
+	broken, err = a.Preflight(context.Background(), true)
+	if err != nil || !reflect.DeepEqual(broken, []string{"badpkg"}) || !f.called("dpkg --configure -a") {
+		t.Fatalf("a failed repair must report the broken package, not fail: %v %v", broken, err)
+	}
+}
+
+func TestParseAudit(t *testing.T) {
+	two := auditSample + "The following packages are in a mess because of unconfigured prerequisites:\n foo:amd64   bar thing\n"
+	if got := parseAudit(two); !reflect.DeepEqual(got, []string{"badpkg", "foo"}) {
+		t.Errorf("%v", got)
+	}
+	if len(parseAudit("")) != 0 {
+		t.Error("empty audit")
 	}
 }
 

@@ -65,6 +65,12 @@ Policy is checked when a task is queued **and again when it runs**, so tightenin
 | `safety.max_upgrades` | int | `0` | Abort if it would upgrade more than this. `0` = off. |
 | `safety.auto_repair` | bool | `true` | apt: if `dpkg --audit` reports a half-configured system (an interrupted earlier run), run `dpkg --configure -a`. If false, such a system is just refused. |
 | `safety.abort_on_hook_failure` | bool | `true` | A failing `pre_update` or `pre_reboot` hook stops the operation. If false it is logged and ignored. |
+| `safety.auto_cleanup` | bool | `true` | If `/var` or `/boot` is below its minimum, first free the package cache, then run `autoremove` (which drops old kernels) and re-check, instead of failing at once. Otherwise a full `/boot` would block every update, including the one that frees it. |
+| `safety.quarantine` | bool | `true` | When an upgrade fails because particular packages could not be unpacked or configured, hold *those* back ("quarantine"), let everything else update, and flag them. Without it one bad package fails every cycle. See "When packages refuse to update" below. |
+| `safety.quarantine_retry` | duration | `"3d"` | A quarantined package is tried again after this long; each repeated failure doubles the wait (maximum 30d). Minimum 1h. |
+| `safety.stuck_after` | duration | `"3d"` | A package that is still upgradable after upgrades that reported success (kept back, blocked by dependencies, vanished from the repository) is flagged once it has been that way this long. Minimum 1h. |
+
+`max_removals` also guards queued tasks and immediate installs: before a task or `apt install` in `now` mode runs, autopkg simulates it and refuses if it would remove protected packages or more than `max_removals` other packages.
 
 `autopkg update -force` overrides `max_removals` and `max_upgrades` for that run. It does **not** override a failed simulation (broken dependencies): that always aborts.
 
@@ -156,11 +162,11 @@ A live patch fixes the running kernel; it does not install the new image. Use `m
 
 | key | type | default | |
 |---|---|---|---|
-| `notify.on` | list | `["failure","reboot"]` | Events to report: `failure`, `success`, `reboot` (restart starting / system came back), `pending` (a restart is waiting; sent when the reason changes, not every retry). |
+| `notify.on` | list | `["failure","reboot","attention"]` | Events to report: `failure`, `success`, `reboot` (restart starting / system came back), `pending` (a restart is waiting; sent when the reason changes, not every retry), `attention` (a package refuses to update, is quarantined or half-configured, or a repository cannot be reached; sent once per problem). |
 | `notify.command` | command | `""` | Run per event with `AUTOPKG_EVENT`, `AUTOPKG_MESSAGE`, `AUTOPKG_HOST` in its environment. 1 minute limit. |
 | `notify.webhook_url` | string | `""` | `http(s)` URL; receives a JSON POST `{"event","host","message","time"}`. 15 second limit. |
 
-Delivery problems are logged, never fatal. The same failure text as the previous cycle is reported once.
+Delivery problems are logged, never fatal. The same failure text as the previous cycle is reported once, and failures that look temporary (network trouble, a busy package lock) are retried after at most 15 minutes and only reported once they have happened three cycles in a row.
 
 ## [shim]
 
@@ -190,3 +196,26 @@ The shim fails closed: a subcommand it does not recognise is blocked, and a brok
 7. with `shim.then_update = true`: a full update cycle, minus the kernel step
 
 Only what can be done faithfully is handled: **plain package names**. Versions (`foo=1.2`), local files (`./x.deb`), repository options (`--enablerepo`, `-t`, `--no-install-recommends`, ...) are refused with an explanation rather than silently dropped; use `autopkg raw` for those. Changing packages needs root; run it with `sudo`. Anything autopkg starts itself (hooks, health checks) bypasses the shim automatically, so hooks can call `apt` without deadlocking on the lock autopkg holds.
+
+---
+
+## When packages refuse to update
+
+autopkg expects things to go wrong and keeps one bad package from stopping the rest of the machine from being patched. Everything below shows up in `autopkg status`, `autopkg doctor` and (event `attention`) in notifications.
+
+| situation | what autopkg does |
+|---|---|
+| A package **fails to unpack or configure** during the upgrade (a failing postinst, a file conflict). dpkg/rpm carry on with the other packages, but the command exits non-zero | The failed package is put in **quarantine** (held back; for apt with `apt-mark hold`, for dnf with `--exclude`). If everything else is already updated the cycle counts as a success; otherwise the upgrade is retried once without it. It is tried again after `quarantine_retry`, with doubling waits. `autopkg quarantine release PKG` retries it at the next cycle |
+| A package is **half-configured** from an earlier run (`dpkg --audit`) | `dpkg --configure -a` is attempted (`safety.auto_repair`). If that does not help, the package is flagged `HALF-CONFIGURED` and the cycle **continues**: apt upgrades everything else around it. Only if a *protected* core package (kernel, libc, systemd, dpkg ...) is broken, or more than five packages are, does the cycle stop. A restart is only refused if a protected package is broken |
+| After a *successful* upgrade a package is **still upgradable** (kept back, held by dependencies, dropped from the repo, phased) | Remembered per cycle; flagged `WON'T UPDATE` after `stuck_after`. Held and quarantined packages are not counted |
+| A repository **cannot be fetched** but `apt-get update` still exits 0 | The error lines are shown as `REPOSITORY` warnings and reported once, because updates from that source silently stop |
+| **Disk is nearly full** | Cache is cleaned, then `autoremove` runs, then the space is checked again (`auto_cleanup`) |
+| A queued task or `apt install` would **remove protected packages** or very many others | Refused after a simulation |
+| **Temporary failures**: network down, apt lock held by another process | Retried after at most 15 minutes; reported only if it happens three cycles in a row |
+| autopkg's own **bug** (a panic) in a cycle or a daemon tick | Recovered: logged with a stack trace, counted as a failed cycle, the daemon keeps running |
+| **State file** truncated or corrupt | Moved aside as `state.json.corrupt-<time>` (the last three are kept), a clean state is started and an error is logged. The task queue, pause and history are lost, patching is not |
+| **Clock** wrong (a machine that boots believing it is 1970 or 2030) | Nothing is scheduled until the clock is after 2024-01-01; timestamps recorded in the future are repaired, so updates and restarts are not postponed for years |
+| State **cannot be written** (disk full, read-only) | At most one cycle is started every 5 minutes no matter what the schedule says, so a broken disk cannot cause an update storm |
+| A restart was requested but the machine **did not restart** | Detected through `boot_id`; reported as a failure |
+| `apt-get`/`dnf` output piped to something that exits (`autopkg update \| head`) | The package manager never sees a broken pipe: output is drained and kept, so dpkg is not killed half way |
+| Ctrl-C at the terminal | The package manager runs in its own process group; autopkg stops *waiting* but lets the current operation finish |

@@ -24,6 +24,9 @@ func acquire(path string, wait time.Duration) (*fileLock, error) {
 		if err == nil {
 			return &fileLock{f}, nil
 		}
+		if err == syscall.EINTR {
+			continue // a signal arrived; just ask again
+		}
 		if err != syscall.EWOULDBLOCK {
 			f.Close()
 			return nil, err

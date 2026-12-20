@@ -6,27 +6,39 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
 
-// Plan is what an upgrade would do, computed with a simulation.
+// Plan is what an operation would do, computed with a simulation.
 type Plan struct {
 	Installs, Upgrades, Removals int
-	Known                        bool // false if the output could not be understood
+	UpgradeNames                 []string // apt only: packages that would be upgraded
+	RemovedNames                 []string // apt only: packages that would be removed
+	KeptBack                     []string // apt only: packages apt refuses to upgrade
+	Known                        bool     // false if the output could not be understood
 }
 
 // Backend hides the differences between apt and dnf.
 type Backend interface {
 	Name() string
-	Refresh(ctx context.Context) error
+	// Refresh updates package metadata. It returns warnings about sources that
+	// could not be reached even though the command as a whole succeeded.
+	Refresh(ctx context.Context) ([]string, error)
 	Plan(ctx context.Context, hold []string) (Plan, error)
+	// PlanChange simulates install/remove/purge of pkgs.
+	PlanChange(ctx context.Context, action string, pkgs []string) (Plan, error)
+	// Pending lists packages that still have an update available.
+	Pending(ctx context.Context, hold []string) ([]string, error)
 	Upgrade(ctx context.Context, hold []string) error
 	Install(ctx context.Context, pkgs []string) error
 	Remove(ctx context.Context, pkgs []string) error
 	Purge(ctx context.Context, pkgs []string) error
 	Autoremove(ctx context.Context) error
 	CleanCache(ctx context.Context) error
+	// FailedPackages names the packages that made a failed command fail.
+	FailedPackages(err error) []string
 	// RebootRequired reports whether the distro says a reboot is needed.
 	RebootRequired(ctx context.Context) (bool, error)
 	// ServicesToRestart lists systemd units running outdated code/libraries.
@@ -39,9 +51,10 @@ type Holder interface {
 	SetHolds(ctx context.Context, hold, unhold []string) error
 }
 
-// Preflighter checks (and optionally repairs) the package database.
+// Preflighter checks (and optionally repairs) the package database. It returns
+// the packages that are still broken (half-configured) afterwards.
 type Preflighter interface {
-	Preflight(ctx context.Context, repair bool) error
+	Preflight(ctx context.Context, repair bool) (broken []string, err error)
 }
 
 // RepoLivepatcher installs live patches for the running kernel from the
@@ -103,38 +116,149 @@ func (a *aptBackend) opts() []string {
 	}
 }
 
-func (a *aptBackend) Refresh(ctx context.Context) error {
-	return a.r.Run(ctx, a.env(), aptGetBin, "update", "-q", "-o", "DPkg::Lock::Timeout=300")
+func (a *aptBackend) Refresh(ctx context.Context) ([]string, error) {
+	if err := a.r.Run(ctx, a.env(), aptGetBin, "update", "-q", "-o", "DPkg::Lock::Timeout=300"); err != nil {
+		return nil, err
+	}
+	// `apt-get update` exits 0 even when some sources could not be fetched.
+	return refreshWarnings(a.r.LastTail()), nil
+}
+
+var refreshWarnRe = regexp.MustCompile(`^(Err:|W: Failed to fetch|W: GPG error|W: Some index files failed|E: Some index files failed|W: An error occurred during the signature verification|W: The repository .* (does not have|is not signed))`)
+
+func refreshWarnings(tail string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, l := range strings.Split(strings.ReplaceAll(tail, "\r", ""), "\n") {
+		l = strings.TrimSpace(l)
+		if refreshWarnRe.MatchString(l) && !seen[l] {
+			seen[l] = true
+			out = append(out, truncate(l, 200))
+		}
+		if len(out) == 5 {
+			break
+		}
+	}
+	return out
 }
 
 var aptInstRe = regexp.MustCompile(`^Inst (\S+)( \[[^\]]*\])?`)
 
-func (a *aptBackend) Plan(ctx context.Context, _ []string) (Plan, error) {
-	out, code, err := a.r.Capture(ctx, aptGetBin, "-s", "-q", "-o", "Debug::NoLocking=1", "dist-upgrade")
+func (a *aptBackend) simulate(ctx context.Context, args ...string) (Plan, error) {
+	full := append([]string{"-s", "-q", "-o", "Debug::NoLocking=1"}, args...)
+	out, code, err := a.r.Capture(ctx, aptGetBin, full...)
 	if err != nil {
 		return Plan{}, err
 	}
 	if code != 0 {
-		return Plan{}, fmt.Errorf("apt-get -s dist-upgrade exited %d (broken or held-back dependencies?):\n%s", code, tail(out, 12))
+		return Plan{}, fmt.Errorf("apt-get %s exited %d (broken or held-back dependencies?):\n%s", strings.Join(args, " "), code, tail(out, 12))
 	}
 	return parseAptPlan(out), nil
 }
 
+func (a *aptBackend) Plan(ctx context.Context, _ []string) (Plan, error) {
+	return a.simulate(ctx, "dist-upgrade")
+}
+
+func (a *aptBackend) PlanChange(ctx context.Context, action string, pkgs []string) (Plan, error) {
+	return a.simulate(ctx, append([]string{action}, pkgs...)...)
+}
+
+func (a *aptBackend) Pending(ctx context.Context, hold []string) ([]string, error) {
+	p, err := a.Plan(ctx, hold)
+	if err != nil {
+		return nil, err
+	}
+	return sortedUnique(append(append([]string(nil), p.UpgradeNames...), p.KeptBack...)), nil
+}
+
+func (a *aptBackend) FailedPackages(err error) []string { return aptFailedPackages(outputTail(err)) }
+
 func parseAptPlan(out string) Plan {
 	p := Plan{Known: true}
 	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
 		switch {
-		case strings.HasPrefix(line, "Remv "), strings.HasPrefix(line, "Purg "):
+		case len(f) >= 2 && (f[0] == "Remv" || f[0] == "Purg"):
 			p.Removals++
+			p.RemovedNames = append(p.RemovedNames, stripArch(f[1]))
 		case strings.HasPrefix(line, "Inst "):
 			if m := aptInstRe.FindStringSubmatch(line); m != nil && m[2] != "" {
 				p.Upgrades++
+				p.UpgradeNames = append(p.UpgradeNames, stripArch(m[1]))
 			} else {
 				p.Installs++
 			}
 		}
 	}
+	p.KeptBack = parseKeptBack(out)
 	return p
+}
+
+func stripArch(n string) string { n, _, _ = strings.Cut(n, ":"); return n }
+
+func parseKeptBack(out string) []string {
+	var names []string
+	lines := strings.Split(out, "\n")
+	for i, l := range lines {
+		if !strings.Contains(l, "have been kept back") {
+			continue
+		}
+		for _, n := range lines[i+1:] {
+			if !strings.HasPrefix(n, "  ") {
+				break
+			}
+			for _, f := range strings.Fields(n) {
+				if pkgRe.MatchString(f) {
+					names = append(names, stripArch(f))
+				}
+			}
+		}
+	}
+	return names
+}
+
+var dpkgErrRe = regexp.MustCompile(`dpkg: error processing package (\S+) \(`)
+
+// aptFailedPackages names the packages dpkg could not unpack or configure.
+func aptFailedPackages(out string) []string {
+	var names []string
+	add := func(n string) {
+		n = stripArch(strings.TrimSpace(n))
+		if pkgRe.MatchString(n) && !strings.HasSuffix(n, ".deb") {
+			names = append(names, n)
+		}
+	}
+	inList := false
+	for _, l := range strings.Split(strings.ReplaceAll(out, "\r", ""), "\n") {
+		switch {
+		case strings.HasPrefix(l, "Errors were encountered while processing"):
+			inList = true
+			continue
+		case inList && strings.HasPrefix(l, " ") && len(strings.Fields(l)) > 0:
+			add(strings.Fields(l)[0])
+			continue
+		case inList:
+			inList = false
+		}
+		if m := dpkgErrRe.FindStringSubmatch(l); m != nil {
+			add(m[1])
+		}
+	}
+	return sortedUnique(names)
+}
+
+func sortedUnique(in []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, s := range in {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // dist-upgrade (not upgrade): new kernel packages are new package names and
@@ -187,35 +311,45 @@ func (a *aptBackend) installed(ctx context.Context, pkg string) bool {
 	return err == nil && code == 0
 }
 
-func (a *aptBackend) Preflight(ctx context.Context, repair bool) error {
-	audit := func() (string, error) {
+// parseAudit extracts the package names from `dpkg --audit` output: the
+// package lines are the ones indented by a single space.
+func parseAudit(out string) []string {
+	var names []string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, " ") && !strings.HasPrefix(l, "  ") {
+			if f := strings.Fields(l); len(f) > 0 && pkgRe.MatchString(f[0]) {
+				names = append(names, stripArch(f[0]))
+			}
+		}
+	}
+	return sortedUnique(names)
+}
+
+// Preflight returns the packages that are still half-configured. A failed
+// repair is NOT an error: apt-get still upgrades everything else around a
+// package that will not configure (verified against real apt), so one broken
+// package must not freeze updates for the whole machine.
+func (a *aptBackend) Preflight(ctx context.Context, repair bool) ([]string, error) {
+	audit := func() ([]string, string, error) {
 		out, _, err := a.r.Capture(ctx, dpkgBin, "--audit")
-		return strings.TrimSpace(out), err
+		return parseAudit(out), strings.TrimSpace(out), err
 	}
-	out, err := audit()
+	broken, raw, err := audit()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if out == "" {
-		return nil
+	if raw == "" || !repair {
+		return broken, nil
 	}
-	if !repair {
-		return fmt.Errorf("dpkg reports packages in an inconsistent state (run: dpkg --configure -a):\n%s", tail(out, 10))
-	}
-	slog.Warn("dpkg database is inconsistent, attempting dpkg --configure -a", "audit", tail(out, 5))
+	slog.Warn("dpkg database is inconsistent, attempting dpkg --configure -a", "packages", broken)
 	if err := a.r.Run(ctx, a.env(), dpkgBin, "--configure", "-a", "--force-confdef", "--force-confold"); err != nil {
-		return fmt.Errorf("dpkg --configure -a failed: %w", err)
+		slog.Warn("dpkg --configure -a did not succeed", "err", err)
 	}
 	if a.cfg != nil && a.cfg.DryRun {
-		return nil
+		return broken, nil
 	}
-	if out, err = audit(); err != nil {
-		return err
-	}
-	if out != "" {
-		return fmt.Errorf("dpkg is still inconsistent after repair:\n%s", tail(out, 10))
-	}
-	return nil
+	broken, _, err = audit()
+	return broken, err
 }
 
 func (a *aptBackend) RebootRequired(context.Context) (bool, error) {
@@ -274,14 +408,25 @@ func (d *dnfBackend) upgradeArgs(hold []string) []string {
 	return args
 }
 
-func (d *dnfBackend) Refresh(ctx context.Context) error {
-	return d.r.Run(ctx, nil, dnfBin, "-y", "makecache")
+func (d *dnfBackend) Refresh(ctx context.Context) ([]string, error) {
+	return nil, d.r.Run(ctx, nil, dnfBin, "-y", "makecache")
 }
 
 var dnfSummaryRe = regexp.MustCompile(`(?mi)^\s*(Install|Installing|Upgrade|Upgrading|Remove|Removing|Downgrade|Downgrading|Reinstall|Reinstalling)\s*:?\s+(\d+)\s+packages?`)
 
 func (d *dnfBackend) Plan(ctx context.Context, hold []string) (Plan, error) {
-	args := append(d.upgradeArgs(hold), "--assumeno")
+	return d.simulate(ctx, append(d.upgradeArgs(hold), "--assumeno"))
+}
+
+func (d *dnfBackend) PlanChange(ctx context.Context, action string, pkgs []string) (Plan, error) {
+	verb := "install"
+	if action != "install" {
+		verb = "remove"
+	}
+	return d.simulate(ctx, append([]string{verb, "--assumeno"}, pkgs...))
+}
+
+func (d *dnfBackend) simulate(ctx context.Context, args []string) (Plan, error) {
 	out, _, err := d.r.Capture(ctx, dnfBin, args...)
 	if err != nil {
 		return Plan{}, err
@@ -289,13 +434,22 @@ func (d *dnfBackend) Plan(ctx context.Context, hold []string) (Plan, error) {
 	return parseDnfPlan(out)
 }
 
+var dnfErrorRe = regexp.MustCompile(`(?mi)^(Error:|No match for argument|Problem( \d+)?:|Failed to|Cannot |Curl error)`)
+
+// parseDnfPlan reads dnf's transaction summary. Output that is clearly an
+// error is an error; output in a format we do not recognise is an UNKNOWN
+// plan, not a failure, so a changed dnf output format cannot block patching.
 func parseDnfPlan(out string) (Plan, error) {
 	if strings.Contains(out, "Nothing to do") {
 		return Plan{Known: true}, nil
 	}
 	ms := dnfSummaryRe.FindAllStringSubmatch(out, -1)
 	if len(ms) == 0 {
-		return Plan{}, fmt.Errorf("could not understand dnf's transaction summary:\n%s", tail(out, 12))
+		if dnfErrorRe.MatchString(out) {
+			return Plan{}, fmt.Errorf("dnf could not resolve the transaction:\n%s", tail(out, 12))
+		}
+		slog.Warn("could not read dnf's transaction summary; the safety limits cannot be checked this time", "output", tail(out, 6))
+		return Plan{Known: false}, nil
 	}
 	p := Plan{Known: true}
 	for _, m := range ms {
@@ -310,6 +464,79 @@ func parseDnfPlan(out string) (Plan, error) {
 		}
 	}
 	return p, nil
+}
+
+var dnfArches = map[string]bool{"x86_64": true, "aarch64": true, "noarch": true, "i686": true, "ppc64le": true, "s390x": true, "armv7hl": true}
+
+// Pending uses `dnf check-update`: exit 100 = updates available (listed),
+// 0 = none, anything else = failure.
+func (d *dnfBackend) Pending(ctx context.Context, hold []string) ([]string, error) {
+	args := []string{"-q", "check-update"}
+	if d.cfg != nil && d.cfg.Update.SecurityOnly {
+		args = append(args, "--security")
+	}
+	if len(hold) > 0 {
+		args = append(args, "--exclude="+strings.Join(hold, ","))
+	}
+	out, code, err := d.r.Capture(ctx, dnfBin, args...)
+	if err != nil {
+		return nil, err
+	}
+	switch code {
+	case 0:
+		return nil, nil
+	case 100:
+	default:
+		return nil, fmt.Errorf("dnf check-update exited %d", code)
+	}
+	var names []string
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Fields(l)
+		if len(f) == 0 {
+			if len(names) > 0 {
+				break
+			}
+			continue
+		}
+		if strings.HasPrefix(l, "Obsoleting") || len(f) < 3 {
+			break
+		}
+		name := f[0]
+		if i := strings.LastIndex(name, "."); i > 0 && dnfArches[name[i+1:]] {
+			name = name[:i]
+		}
+		if pkgRe.MatchString(name) {
+			names = append(names, name)
+		}
+	}
+	return sortedUnique(names), nil
+}
+
+var (
+	dnfScriptletRe = regexp.MustCompile(`Error in \w+ scriptlet in rpm package (\S+)`)
+	dnfConflictRe  = regexp.MustCompile(`from install of (\S+) conflicts`)
+	nevraRe        = regexp.MustCompile(`^(.+)-[^-]+-[^-]+\.[A-Za-z0-9_]+$`)
+)
+
+func (d *dnfBackend) FailedPackages(err error) []string { return dnfFailedPackages(outputTail(err)) }
+
+func dnfFailedPackages(out string) []string {
+	var names []string
+	add := func(n string) {
+		if m := nevraRe.FindStringSubmatch(n); m != nil {
+			n = m[1]
+		}
+		if pkgRe.MatchString(n) {
+			names = append(names, n)
+		}
+	}
+	for _, m := range dnfScriptletRe.FindAllStringSubmatch(out, -1) {
+		add(m[1])
+	}
+	for _, m := range dnfConflictRe.FindAllStringSubmatch(out, -1) {
+		add(m[1])
+	}
+	return sortedUnique(names)
 }
 
 func (d *dnfBackend) Upgrade(ctx context.Context, hold []string) error {

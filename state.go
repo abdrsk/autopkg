@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 )
 
@@ -62,7 +64,34 @@ type State struct {
 	RestartMode   string         `json:"restart_mode,omitempty"` // "kexec" or "reboot": what WE triggered
 	PausedUntil   time.Time      `json:"paused_until"`
 	JitterNS      int64          `json:"jitter_ns"`
+	RestartBootID string         `json:"restart_boot_id,omitempty"` // boot_id when we asked for the restart
+	FailStreak    int            `json:"fail_streak"`               // consecutive failed cycles
+	LastTransient bool           `json:"last_transient"`            // the last failure looked temporary (network, lock)
+	Stuck         []Flagged      `json:"stuck,omitempty"`           // still upgradable after a successful upgrade
+	Broken        []Flagged      `json:"broken,omitempty"`          // half-configured packages
+	Quarantine    []Quarantined  `json:"quarantine,omitempty"`      // packages that refused to install, held back for a while
+	RepoWarnings  []string       `json:"repo_warnings,omitempty"`   // metadata sources that could not be fetched
 	History       []HistoryEntry `json:"history,omitempty"`
+}
+
+// Flagged is a package that needs a human's attention.
+type Flagged struct {
+	Name      string    `json:"name"`
+	Reason    string    `json:"reason,omitempty"`
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+	Cycles    int       `json:"cycles"`
+	Notified  bool      `json:"notified,omitempty"`
+}
+
+// Quarantined is a package whose installation failed. It is held back (so it
+// cannot block everything else) until RetryAt, then tried again.
+type Quarantined struct {
+	Name     string    `json:"name"`
+	Reason   string    `json:"reason,omitempty"`
+	Since    time.Time `json:"since"`
+	RetryAt  time.Time `json:"retry_at"`
+	Failures int       `json:"failures"`
 }
 
 const maxHistory = 30
@@ -92,7 +121,16 @@ func (p Paths) loadState() (*State, error) {
 	}
 	s := &State{}
 	if err := json.Unmarshal(b, s); err != nil {
-		return nil, fmt.Errorf("%s is corrupt: %v", p.StateFile, err)
+		// A truncated or garbled state file must not stop patching for good:
+		// keep it for inspection, shout, and start fresh.
+		moved := fmt.Sprintf("%s.corrupt-%d", p.StateFile, time.Now().Unix())
+		if rerr := os.Rename(p.StateFile, moved); rerr != nil {
+			return nil, fmt.Errorf("%s is corrupt (%v) and cannot be moved aside: %v", p.StateFile, err, rerr)
+		}
+		pruneCorrupt(p.StateFile)
+		slog.Error("STATE FILE WAS CORRUPT: moved aside and starting with a clean state (queue, pause and history are lost)",
+			"moved_to", moved, "err", err)
+		return &State{NextTaskID: 1}, nil
 	}
 	if s.NextTaskID < 1 {
 		s.NextTaskID = 1
@@ -121,12 +159,76 @@ func (p Paths) withState(fn func(*State)) (*State, error) {
 	if err != nil {
 		return nil, err
 	}
-	tmp := p.StateFile + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp, p.StateFile); err != nil {
+	if err := writeFileAtomic(p.StateFile, b, 0o600); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// writeFileAtomic replaces path with data so that after a crash or power loss
+// (we trigger reboots, after all) the file is either the old or the new
+// content, never empty or half written: write, fsync, rename, fsync the dir.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	return nil
+}
+
+// pruneCorrupt keeps only the three newest quarantined state files.
+func pruneCorrupt(stateFile string) {
+	files, _ := filepath.Glob(stateFile + ".corrupt-*")
+	sort.Strings(files)
+	for len(files) > 3 {
+		os.Remove(files[0])
+		files = files[1:]
+	}
+}
+
+// sanitizeState repairs timestamps that cannot be right because the clock was
+// wrong when they were written (a machine that booted believing it was 2030
+// would otherwise postpone its updates, or refuse to restart, for years).
+func sanitizeState(s *State, now time.Time) (changed bool) {
+	if !clockSane(now) {
+		return false
+	}
+	if inFuture(s.LastRun, now) {
+		s.LastRun, changed = time.Time{}, true // "never ran": schedule soon
+	}
+	if inFuture(s.LastSuccess, now) {
+		s.LastSuccess, changed = time.Time{}, true
+	}
+	if inFuture(s.LastReboot, now) {
+		s.LastReboot, changed = time.Time{}, true // "unknown": must not look like a restart that just happened
+	}
+	for _, t := range []*time.Time{&s.StaleSince, &s.LastFullBoot} {
+		if inFuture(*t, now) {
+			*t, changed = now, true
+		}
+	}
+	return changed
 }

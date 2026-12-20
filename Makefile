@@ -1,4 +1,4 @@
-VERSION ?= 0.4.0
+VERSION ?= 0.5.0
 .PHONY: build test dist zip clean
 build:
 	CGO_ENABLED=0 go build -trimpath -o dist/autopkg-local .

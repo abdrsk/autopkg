@@ -29,6 +29,19 @@ autopkg resume
 
 `autopkg -dry-run <command>` works for every command that does something and logs what it would run.
 
+## Packages needing attention
+
+`autopkg status` ends with a "needs attention" block when something is wrong that autopkg could not fix itself:
+
+| label | meaning | what to do |
+|---|---|---|
+| `QUARANTINED` | the package failed to install or configure; it is held back and retried later | read the reason, fix the cause (often a broken postinst script or a file conflict), then `autopkg quarantine release PKG` |
+| `HALF-CONFIGURED` | dpkg could not finish configuring it | `dpkg --audit`, then `dpkg --configure PKG` and read the error |
+| `WON'T UPDATE` | still upgradable after upgrades "succeeded" | `apt-get -s dist-upgrade` (look at "kept back") or `dnf upgrade --assumeno`; usually a dependency or a repository problem; `apt-mark showhold` for holds you forgot |
+| `REPOSITORY` | a package source could not be fetched | check network, mirror, GPG key |
+
+You are notified once per problem (event `attention`). It disappears from the list by itself when the cause is gone.
+
 ## "Why did / didn't it ...?"
 
 | question | look at |

@@ -92,6 +92,9 @@ type Config struct {
 		WebhookURL string
 		On         []string // failure | success | reboot | pending
 	}
+	Metrics struct {
+		File string // Prometheus textfile (node_exporter textfile collector); empty = off
+	}
 	Shim struct {
 		AllowReadonly bool
 		Mode          string // block | queue | now: what `apt install foo` does
@@ -398,6 +401,10 @@ func (d *decoder) decode(c *Config, doc map[string]any) {
 	d.strs(n, "notify", "on", &c.Notify.On)
 	d.leftovers("notify", n)
 
+	mt := d.table(doc, "metrics")
+	d.str(mt, "metrics", "file", &c.Metrics.File)
+	d.leftovers("metrics", mt)
+
 	sh := d.table(doc, "shim")
 	d.boolean(sh, "shim", "allow_readonly", &c.Shim.AllowReadonly)
 	_, modeGiven := sh["mode"]
@@ -539,6 +546,9 @@ func (c *Config) validate() []string {
 	if _, err := inWindow(c.Kernel.RebootWindow, time.Now()); err != nil {
 		add("kernel.reboot_window: %v", err)
 	}
+	if c.Metrics.File != "" && !strings.HasPrefix(c.Metrics.File, "/") {
+		add("metrics.file must be an absolute path")
+	}
 	switch c.Shim.Mode {
 	case "block", "queue", "now":
 	default:
@@ -549,9 +559,9 @@ func (c *Config) validate() []string {
 	}
 	for _, ev := range c.Notify.On {
 		switch ev {
-		case "failure", "success", "reboot", "pending", "attention":
+		case "failure", "success", "reboot", "pending", "attention", "report":
 		default:
-			add("notify.on: unknown event %q (failure, success, reboot, pending, attention)", ev)
+			add("notify.on: unknown event %q (failure, success, reboot, pending, attention, report)", ev)
 		}
 	}
 	if c.Notify.WebhookURL != "" {

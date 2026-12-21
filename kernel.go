@@ -264,6 +264,59 @@ func (a *App) checkRestartHappened() {
 	a.notify("failure", "a restart was requested but the machine did not restart (inhibited? hung shutdown?)")
 }
 
+const (
+	kernelUpToDate     = "up-to-date"
+	kernelLeaveToHuman = "leave-to-human"
+	kernelAct          = "act"
+)
+
+// kernelNeed is the decision about the kernel, free of side effects so that
+// handleKernel, `autopkg plan` and `autopkg why` all agree.
+type kernelNeed struct {
+	Running, Newest string
+	Stale           bool
+	NeedReboot      bool
+	FullDue         bool
+	FullWhy         string
+	Reason          string
+	Strategy        []string
+	Action          string
+}
+
+func decideKernel(cfg *Config, running, newest string, needReboot bool, st *State, now time.Time) kernelNeed {
+	n := kernelNeed{Running: running, Newest: newest, NeedReboot: needReboot}
+	n.Stale = newest != "" && versionCompare(newest, running) > 0
+	n.FullDue, n.FullWhy = fullRebootDue(cfg, st, now)
+	if !n.Stale && !needReboot && !n.FullDue {
+		n.Action = kernelUpToDate
+		return n
+	}
+	n.Strategy = cfg.Kernel.Strategy
+	n.Reason = "reboot required by installed updates"
+	switch {
+	case n.Stale:
+		n.Reason = fmt.Sprintf("kernel %s installed, running %s", newest, running)
+	case needReboot && !cfg.Kernel.RebootIfRequired && !n.FullDue:
+		n.Action = kernelLeaveToHuman
+		return n
+	case !needReboot:
+		n.Reason = n.FullWhy
+	}
+	if n.FullDue && n.Stale {
+		n.Reason += "; " + n.FullWhy
+	}
+	if !n.Stale || n.FullDue {
+		// glibc/systemd/microcode, or the periodic full reboot: kexec and live
+		// patches do not help, only a plain reboot does (unless strategy is "none").
+		n.Strategy = []string{"reboot"}
+		if contains(cfg.Kernel.Strategy, "none") {
+			n.Strategy = []string{"none"}
+		}
+	}
+	n.Action = kernelAct
+	return n
+}
+
 // setPending records a pending restart, notifying only when it changes.
 func (a *App) setPending(reason string) {
 	st, _ := a.paths.loadState()
@@ -287,19 +340,19 @@ func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 	a.checkRestartHappened()
 	running := kernelRelease()
 	newest := newestKernel(a.paths.Boot, running)
-	stale := newest != "" && versionCompare(newest, running) > 0
 	needReboot, err := a.be.RebootRequired(ctx)
 	if err != nil {
 		slog.Warn("could not query reboot-required", "err", err)
 	}
 	prev, _ := a.paths.loadState()
-	fullDue, fullWhy := fullRebootDue(a.cfg, prev, time.Now())
+	need := decideKernel(a.cfg, running, newest, needReboot, prev, time.Now())
+	stale, reason, strategy := need.Stale, need.Reason, need.Strategy
 	already := prev != nil && prev.RebootPending // repeat visits while waiting are logged quietly
 	lvl := slog.LevelInfo
 	if already {
 		lvl = slog.LevelDebug
 	}
-	if !stale && !needReboot && !fullDue {
+	if need.Action == kernelUpToDate {
 		a.clearPending()
 		slog.Info("kernel up to date", "running", running)
 		return nil
@@ -319,29 +372,10 @@ func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 	} else {
 		a.record(func(s *State) { s.StaleSince = time.Time{} })
 	}
-
-	strategy := a.cfg.Kernel.Strategy
-	reason := "reboot required by installed updates"
-	switch {
-	case stale:
-		reason = fmt.Sprintf("kernel %s installed, running %s", newest, running)
-	case needReboot && !a.cfg.Kernel.RebootIfRequired && !fullDue:
+	if need.Action == kernelLeaveToHuman {
 		slog.Warn("reboot required by installed updates; reboot_if_required=false, leaving it to you")
 		a.setPending(reason)
 		return nil
-	case !needReboot:
-		reason = fullWhy
-	}
-	if fullDue && stale {
-		reason += "; " + fullWhy
-	}
-	if !stale || fullDue {
-		// glibc/systemd/microcode, or the periodic full reboot: kexec and live
-		// patches do not help, only a plain reboot does (unless strategy is "none").
-		strategy = []string{"reboot"}
-		if contains(a.cfg.Kernel.Strategy, "none") {
-			strategy = []string{"none"}
-		}
 	}
 	slog.Log(ctx, lvl, "kernel action needed", "reason", reason, "strategy", strategy)
 
@@ -356,7 +390,7 @@ func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 			if !stale {
 				continue
 			}
-			ok, err := a.tryLivepatch(ctx, running)
+			ok, via, err := a.tryLivepatch(ctx, running)
 			if err != nil {
 				errs = append(errs, err)
 			}
@@ -368,7 +402,10 @@ func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 					"waiting", now.Sub(staleSince).Round(time.Hour), "max_age", max)
 				continue
 			}
-			a.record(func(s *State) { s.RebootPending, s.RebootReason = false, "" })
+			a.record(func(s *State) {
+				s.RebootPending, s.RebootReason = false, ""
+				s.LivepatchVia, s.LivepatchAt = via, time.Now()
+			})
 			slog.Info("running kernel is live-patched; the newer image will be used at the next restart", "installed", newest, "running", running)
 			return nil
 

@@ -55,6 +55,9 @@ type cycleReport struct {
 	upgrades, removals, tasks int
 	restarted                 []string
 	quarantined               []string
+	before                    map[string][]string // installed packages at the start of the cycle
+	changes                   []PkgChange         // the update report
+	haveReport                bool
 	notifiedText              string // failure text already reported for this cycle
 }
 
@@ -83,6 +86,16 @@ func (a *App) commit(start time.Time, rep *cycleReport, err error) {
 	a.record(func(s *State) {
 		e := HistoryEntry{Start: start, End: time.Now(), OK: err == nil, Upgrades: rep.upgrades,
 			Removals: rep.removals, Tasks: rep.tasks, Restarted: rep.restarted}
+		if rep.haveReport {
+			up, inst, rem := countKinds(rep.changes)
+			e.Upgrades, e.Removals = up+inst, rem // what really happened, not what was planned
+			e.Changes, e.ChangesTotal = storedChanges(rep.changes)
+		}
+		for _, h := range s.History {
+			if h.Start.Equal(start) {
+				e.Interrupted = h.Interrupted
+			}
+		}
 		if err != nil {
 			e.Error = truncate(err.Error(), 600)
 			s.LastError = e.Error
@@ -141,7 +154,12 @@ func (a *App) runUpdate(ctx context.Context, o RunOpts) error {
 	a.record(func(s *State) { s.LastRun = start; s.JitterNS = a.newJitter() })
 	slog.Info("update cycle starting", "backend", a.be.Name(), "dry_run", a.cfg.DryRun)
 
+	a.recoverInterrupted() // we hold the run lock: a journal left behind belongs to a cycle that died
+	a.beginCycle(start)
+	defer a.endCycle()
+	rep.before = a.snapshot(ctx)
 	err := a.safely("update cycle", func() error { return a.cycle(ctx, o, rep, start) })
+	a.fillChanges(ctx, rep)
 	result := "ok"
 	if err != nil {
 		result = "failed"
@@ -158,8 +176,16 @@ func (a *App) runUpdate(ctx context.Context, o RunOpts) error {
 		if len(rep.quarantined) > 0 {
 			msg += "; quarantined: " + strings.Join(rep.quarantined, ", ")
 		}
+		if rep.haveReport && len(rep.changes) > 0 {
+			msg += "\n" + formatChanges(rep.changes, 10)
+		}
 		a.notify("success", msg)
 	}
+	if rep.haveReport && len(rep.changes) > 0 {
+		a.notify("report", fmt.Sprintf("update report (%s):\n%s", summaryLine(rep.changes), formatChanges(rep.changes, 25)))
+	}
+	a.step(stepPost)
+	defer a.writeMetrics() // runs after endCycle (deferred earlier), so "cycle_running" is already 0
 	if herr := a.runHook(ctx, "post_update", a.cfg.Hooks.PostUpdate, "AUTOPKG_RESULT="+result); herr != nil {
 		slog.Warn("post_update hook failed", "err", herr)
 	}
@@ -171,12 +197,15 @@ func (a *App) runUpdate(ctx context.Context, o RunOpts) error {
 // upgrade stops the cycle; a failed upgrade stops everything after it, so we
 // never restart services or reboot on top of a half-upgraded system.
 func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time.Time) error {
+	a.step(stepPreflight)
 	if err := a.preflight(ctx); err != nil {
 		return fmt.Errorf("preflight: %w", err)
 	}
+	a.step(stepHooks)
 	if err := a.gateHook(ctx, "pre_update", a.cfg.Hooks.PreUpdate); err != nil {
 		return err
 	}
+	a.step(stepRefresh)
 
 	rctx, cancel := context.WithTimeout(ctx, a.cfg.Update.RefreshTimeout)
 	warns, err := a.be.Refresh(rctx)
@@ -192,10 +221,12 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 	}
 
 	var errs []error
+	a.step(stepTasks)
 	n, terrs := a.runTasks(ctx)
 	rep.tasks = n
 	errs = append(errs, terrs...)
 
+	a.step(stepPlan)
 	plan, err := a.be.Plan(ctx, a.effectiveHold())
 	if err != nil {
 		return errors.Join(append(errs, fmt.Errorf("planning the upgrade: %w", err))...)
@@ -211,6 +242,7 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 		}
 	}
 
+	a.step(stepUpgrade)
 	uctx := ctx
 	if t := a.cfg.Update.UpgradeTimeout; t > 0 {
 		var ucancel context.CancelFunc
@@ -222,6 +254,7 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 	}
 	a.afterUpgrade(ctx)
 	a.recheckBroken(ctx)
+	a.step(stepCleanup)
 	if a.cfg.Update.Autoremove {
 		if err := a.be.Autoremove(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("autoremove: %w", err))
@@ -233,6 +266,7 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 		}
 	}
 
+	a.step(stepServices)
 	if !o.NoServices {
 		restarted, err := a.restartServices(ctx)
 		rep.restarted = restarted
@@ -242,6 +276,7 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 	}
 
 	block := ""
+	a.step(stepHealth)
 	if err := a.healthCheck(ctx); err != nil {
 		errs = append(errs, err)
 		if a.cfg.Health.AbortRebootOnFailure {
@@ -253,11 +288,13 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 		return errors.Join(errs...)
 	}
 	// A restart may kill this process, so record the outcome so far first.
+	a.fillChanges(ctx, rep)
 	if pre := errors.Join(errs...); pre != nil {
 		a.failAndNotify(start, rep, pre)
 	} else {
 		a.commit(start, rep, nil)
 	}
+	a.step(stepKernel)
 	if err := a.handleKernel(ctx, block); err != nil {
 		errs = append(errs, err)
 	}

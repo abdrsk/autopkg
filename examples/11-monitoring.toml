@@ -1,0 +1,16 @@
+# Know what autopkg is doing without reading logs: Prometheus metrics for
+# node_exporter's textfile collector, and a full update report after every
+# cycle that changed something.
+#
+# Alert ideas (Prometheus):
+#   time() - autopkg_last_success_timestamp_seconds > 3*86400   # no successful update for 3 days
+#   autopkg_flagged_packages > 0                                 # something refuses to update
+#   autopkg_kernel_waiting_seconds > 7*86400                     # a newer kernel has waited a week
+#   autopkg_failed_cycles_in_a_row >= 3
+
+[metrics]
+file = "/var/lib/node_exporter/textfile_collector/autopkg.prom"
+
+[notify]
+on = ["failure", "attention", "reboot", "report"]   # "report": name, old -> new, after every cycle that changed packages
+webhook_url = "https://chat.example.org/hooks/patching"

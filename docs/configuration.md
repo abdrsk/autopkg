@@ -162,11 +162,19 @@ A live patch fixes the running kernel; it does not install the new image. Use `m
 
 | key | type | default | |
 |---|---|---|---|
-| `notify.on` | list | `["failure","reboot","attention"]` | Events to report: `failure`, `success`, `reboot` (restart starting / system came back), `pending` (a restart is waiting; sent when the reason changes, not every retry), `attention` (a package refuses to update, is quarantined or half-configured, or a repository cannot be reached; sent once per problem). |
+| `notify.on` | list | `["failure","reboot","attention"]` | Events to report: `failure`, `success` (includes the first 10 package changes), `reboot` (restart starting / system came back), `pending` (a restart is waiting; sent when the reason changes, not every retry), `attention` (a package refuses to update, is quarantined or half-configured, or a repository cannot be reached; sent once per problem), `report` (after every cycle that changed packages: the update report with up to 25 changes, name and old -> new version). |
 | `notify.command` | command | `""` | Run per event with `AUTOPKG_EVENT`, `AUTOPKG_MESSAGE`, `AUTOPKG_HOST` in its environment. 1 minute limit. |
 | `notify.webhook_url` | string | `""` | `http(s)` URL; receives a JSON POST `{"event","host","message","time"}`. 15 second limit. |
 
 Delivery problems are logged, never fatal. The same failure text as the previous cycle is reported once, and failures that look temporary (network trouble, a busy package lock) are retried after at most 15 minutes and only reported once they have happened three cycles in a row.
+
+## [metrics]
+
+| key | type | default | |
+|---|---|---|---|
+| `metrics.file` | path | `""` | Write Prometheus metrics (text exposition format) to this file, atomically, at daemon start, after every cycle and once a minute. Point it into node_exporter's textfile collector directory. Empty = off. `autopkg metrics` prints the same text on demand. The values come from the state file; no package manager is run to produce them. |
+
+Metrics: `autopkg_last_success_timestamp_seconds`, `autopkg_last_cycle_ok`, `autopkg_failed_cycles_in_a_row`, `autopkg_next_run_timestamp_seconds`, `autopkg_paused`, `autopkg_cycle_running`, `autopkg_tasks{state}`, `autopkg_flagged_packages{kind}` and `autopkg_flagged_package{kind,name}`, `autopkg_repo_warnings`, `autopkg_restart_pending`, `autopkg_kernel_stale`, `autopkg_kernel_waiting_seconds`, `autopkg_last_full_boot_timestamp_seconds`, `autopkg_full_reboot_due_timestamp_seconds`, `autopkg_livepatch_last_applied_timestamp_seconds`, `autopkg_last_cycle_duration_seconds` / `_upgraded_packages` / `_removed_packages`, `autopkg_info{version,backend}`. Useful alerts: `time() - autopkg_last_success_timestamp_seconds > 3*86400`, `autopkg_flagged_packages > 0`, `autopkg_kernel_waiting_seconds > 7*86400`.
 
 ## [shim]
 

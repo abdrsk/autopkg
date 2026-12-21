@@ -71,6 +71,9 @@ type State struct {
 	Broken        []Flagged      `json:"broken,omitempty"`          // half-configured packages
 	Quarantine    []Quarantined  `json:"quarantine,omitempty"`      // packages that refused to install, held back for a while
 	RepoWarnings  []string       `json:"repo_warnings,omitempty"`   // metadata sources that could not be fetched
+	LivepatchVia  string         `json:"livepatch_via,omitempty"`   // which source last applied live patches
+	LivepatchAt   time.Time      `json:"livepatch_at"`
+	Cycle         *CycleJournal  `json:"cycle,omitempty"` // the cycle in progress (crash recovery)
 	History       []HistoryEntry `json:"history,omitempty"`
 }
 
@@ -107,6 +110,22 @@ type HistoryEntry struct {
 	Tasks     int       `json:"tasks"`
 	Restarted []string  `json:"restarted,omitempty"`
 	Kernel    string    `json:"kernel,omitempty"`
+	// Changes is the update report: what actually changed on the machine,
+	// from a before/after package snapshot ("~ name old -> new", "+ name new", "- name old").
+	Changes      []string `json:"changes,omitempty"`
+	ChangesTotal int      `json:"changes_total,omitempty"`
+	Interrupted  bool     `json:"interrupted,omitempty"`
+}
+
+// CycleJournal records which step a running cycle is in, so that a cycle that
+// dies (kill, crash, power loss) can be recognised and reported afterwards.
+type CycleJournal struct {
+	Start     time.Time `json:"start"`
+	Step      string    `json:"step"`
+	StepSince time.Time `json:"step_since"`
+	BootID    string    `json:"boot_id"`
+	PID       int       `json:"pid"`
+	Manual    bool      `json:"manual,omitempty"`
 }
 
 func (s *State) paused(now time.Time) bool { return now.Before(s.PausedUntil) }

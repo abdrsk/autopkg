@@ -21,7 +21,7 @@ import (
 // A live patch fixes the *running* kernel; it does not make a newer installed
 // kernel image current. kernel.livepatch.max_age bounds how long we rely on it.
 
-func (a *App) tryLivepatch(ctx context.Context, running string) (bool, error) {
+func (a *App) tryLivepatch(ctx context.Context, running string) (bool, string, error) {
 	var errs []error
 	for _, src := range a.cfg.Kernel.Livepatch.Sources {
 		var ok bool
@@ -46,14 +46,14 @@ func (a *App) tryLivepatch(ctx context.Context, running string) (bool, error) {
 		}
 		if ok {
 			slog.Info("live patching in place", "source", src)
-			return true, nil
+			return true, src, nil
 		}
 		if err != nil {
 			slog.Warn("live patch source failed", "source", src, "err", err)
 			errs = append(errs, fmt.Errorf("%s: %w", src, err))
 		}
 	}
-	return false, errors.Join(errs...)
+	return false, "", errors.Join(errs...)
 }
 
 func (a *App) livepatchVendor(ctx context.Context) (bool, error) {

@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const version = "0.5.0"
+const version = "0.6.0"
 
 const usage = `autopkg - scheduled, locked, auto-updating wrapper around apt and dnf
 
@@ -35,10 +35,13 @@ commands:
                                  (waits for running autopkg work; --update also runs a cycle)
   tasks [list]                   show the task queue
   tasks cancel ID | retry | clear
-  status [-json]                 schedule, queue, kernel and restart state, packages needing attention
+  status [-json]                 schedule, queue, kernel, live patch and restart state, packages needing attention
+  plan [-json] [-refresh]        what the next cycle would do (changes nothing)
+  why [updates|restart]          plain-words explanation of why no update / no restart happened
+  metrics                        Prometheus metrics (same text as [metrics] file)
   quarantine [list|release PKG|clear]
                                  packages held back because they failed to install
-  history                        outcome of recent update cycles
+  history [-v]                   outcome of recent update cycles (-v: the packages that changed)
   pause [DURATION|forever]       stop scheduled updates and restarts (default 24h)
   resume                         undo pause
   doctor                         check this host for things that weaken autopkg
@@ -156,7 +159,7 @@ func run(argv []string) int {
 	if cmd == "check-config" {
 		return cmdCheckConfig(cfg, *cfgPath)
 	}
-	readOnly := map[string]bool{"status": true, "history": true, "doctor": true}
+	readOnly := map[string]bool{"status": true, "history": true, "doctor": true, "plan": true, "why": true, "metrics": true}
 	if cmd == "quarantine" && (len(cargs) == 0 || cargs[0] == "list") {
 		readOnly["quarantine"] = true
 	}
@@ -186,7 +189,13 @@ func run(argv []string) int {
 	case "status":
 		rerr = app.cmdStatus(cargs)
 	case "history":
-		rerr = app.cmdHistory()
+		rerr = app.cmdHistory(cargs)
+	case "plan":
+		rerr = app.cmdPlan(cargs)
+	case "why":
+		rerr = app.cmdWhy(cargs)
+	case "metrics":
+		fmt.Print(app.metricsText())
 	case "quarantine":
 		rerr = app.cmdQuarantine(cargs)
 	case "pause":
@@ -347,27 +356,30 @@ func (a *App) cmdTasks(args []string) error {
 }
 
 type statusInfo struct {
-	Backend       string        `json:"backend"`
-	Interval      string        `json:"interval"`
-	LastRun       time.Time     `json:"last_run"`
-	LastSuccess   time.Time     `json:"last_success"`
-	LastError     string        `json:"last_error,omitempty"`
-	NextRun       time.Time     `json:"next_run"`
-	Paused        bool          `json:"paused"`
-	PausedUntil   time.Time     `json:"paused_until"`
-	RunningKernel string        `json:"running_kernel"`
-	NewestKernel  string        `json:"newest_kernel"`
-	RebootPending bool          `json:"restart_pending"`
-	RebootReason  string        `json:"restart_reason,omitempty"`
-	LastFullBoot  time.Time     `json:"last_full_boot"`
-	FullRebootDue time.Time     `json:"full_reboot_due,omitempty"`
-	FailStreak    int           `json:"failed_cycles_in_a_row"`
-	Stuck         []Flagged     `json:"stuck,omitempty"`
-	Broken        []Flagged     `json:"broken,omitempty"`
-	Quarantine    []Quarantined `json:"quarantine,omitempty"`
-	RepoWarnings  []string      `json:"repo_warnings,omitempty"`
-	TasksPending  int           `json:"tasks_pending"`
-	TasksFailed   int           `json:"tasks_failed"`
+	Backend       string         `json:"backend"`
+	Interval      string         `json:"interval"`
+	LastRun       time.Time      `json:"last_run"`
+	LastSuccess   time.Time      `json:"last_success"`
+	LastError     string         `json:"last_error,omitempty"`
+	NextRun       time.Time      `json:"next_run"`
+	Paused        bool           `json:"paused"`
+	PausedUntil   time.Time      `json:"paused_until"`
+	RunningKernel string         `json:"running_kernel"`
+	NewestKernel  string         `json:"newest_kernel"`
+	RebootPending bool           `json:"restart_pending"`
+	RebootReason  string         `json:"restart_reason,omitempty"`
+	LastFullBoot  time.Time      `json:"last_full_boot"`
+	FullRebootDue time.Time      `json:"full_reboot_due,omitempty"`
+	FailStreak    int            `json:"failed_cycles_in_a_row"`
+	LivePatch     *LivepatchView `json:"live_patch,omitempty"`
+	InterruptedAt string         `json:"interrupted_cycle,omitempty"`
+	RunningCycle  string         `json:"running_cycle,omitempty"`
+	Stuck         []Flagged      `json:"stuck,omitempty"`
+	Broken        []Flagged      `json:"broken,omitempty"`
+	Quarantine    []Quarantined  `json:"quarantine,omitempty"`
+	RepoWarnings  []string       `json:"repo_warnings,omitempty"`
+	TasksPending  int            `json:"tasks_pending"`
+	TasksFailed   int            `json:"tasks_failed"`
 }
 
 func (a *App) status() (*statusInfo, error) {
@@ -387,6 +399,17 @@ func (a *App) status() (*statusInfo, error) {
 	}
 	if e := a.cfg.Kernel.FullRebootEvery; e > 0 && !st.LastFullBoot.IsZero() {
 		i.FullRebootDue = st.LastFullBoot.Add(e)
+	}
+	if lv := a.livepatchView(context.Background(), st, running, i.NewestKernel); len(lv.Tools) > 0 || !lv.LastAt.IsZero() || lv.NewestKernel != "" {
+		i.LivePatch = &lv
+	}
+	if st.Cycle != nil {
+		if lock, lerr := acquire(a.paths.RunLock, 0); lerr == nil { // nobody holds the lock: that cycle is gone
+			lock.release()
+			i.InterruptedAt = fmt.Sprintf("a cycle started %s DIED in step %q (the next cycle reports it)", st.Cycle.Start.Local().Format("2006-01-02 15:04:05"), st.Cycle.Step)
+		} else {
+			i.RunningCycle = fmt.Sprintf("running, step %q since %s", st.Cycle.Step, st.Cycle.StepSince.Local().Format("15:04:05"))
+		}
 	}
 	for _, t := range st.Tasks {
 		if t.Failed {
@@ -438,6 +461,13 @@ func (a *App) cmdStatus(args []string) error {
 	if i.RebootPending {
 		fmt.Printf("restart:        PENDING (%s)\n", i.RebootReason)
 	}
+	printLivepatch(i.LivePatch, ts)
+	if i.RunningCycle != "" {
+		fmt.Printf("cycle:          %s\n", i.RunningCycle)
+	}
+	if i.InterruptedAt != "" {
+		fmt.Printf("cycle:          %s\n", i.InterruptedAt)
+	}
 	if !i.LastFullBoot.IsZero() {
 		fmt.Printf("last full boot: %s\n", ts(i.LastFullBoot))
 	}
@@ -447,6 +477,38 @@ func (a *App) cmdStatus(args []string) error {
 	fmt.Printf("tasks:          %d pending, %d failed\n", i.TasksPending, i.TasksFailed)
 	printAttention(i)
 	return nil
+}
+
+func printLivepatch(v *LivepatchView, ts func(time.Time) string) {
+	if v == nil {
+		return
+	}
+	for _, t := range v.Tools {
+		state := "state unknown"
+		if t.Known && t.Active {
+			state = "ACTIVE"
+		} else if t.Known {
+			state = "not active"
+		}
+		fmt.Printf("live patch:     %s: %s", t.Tool, state)
+		if t.Detail != "" {
+			fmt.Printf(" (%s)", truncate(t.Detail, 120))
+		}
+		fmt.Println()
+	}
+	if !v.LastAt.IsZero() {
+		fmt.Printf("                last applied by autopkg via %q on %s\n", v.LastVia, ts(v.LastAt))
+	}
+	if v.NewestKernel != "" {
+		line := fmt.Sprintf("                newer kernel image %s installed", v.NewestKernel)
+		if !v.WaitingSince.IsZero() {
+			line += fmt.Sprintf(", waiting %s", time.Since(v.WaitingSince).Round(time.Hour))
+		}
+		if !v.RestartBy.IsZero() {
+			line += fmt.Sprintf("; a real restart is forced by %s (kernel.livepatch.max_age=%s)", ts(v.RestartBy), v.MaxAge)
+		}
+		fmt.Println(line)
+	}
 }
 
 // printAttention lists everything a human should look at.
@@ -522,7 +584,12 @@ func (a *App) cmdQuarantine(args []string) error {
 	return fmt.Errorf("unknown quarantine subcommand %q", sub)
 }
 
-func (a *App) cmdHistory() error {
+func (a *App) cmdHistory(args []string) error {
+	fs := flag.NewFlagSet("history", flag.ContinueOnError)
+	verbose := fs.Bool("v", false, "list the packages that changed in each cycle")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	st, err := a.paths.loadState()
 	if err != nil {
 		return err
@@ -532,9 +599,12 @@ func (a *App) cmdHistory() error {
 	}
 	for i := len(st.History) - 1; i >= 0; i-- {
 		h := st.History[i]
-		res := "ok    "
-		if !h.OK {
-			res = "FAILED"
+		res := "ok         "
+		switch {
+		case h.Interrupted:
+			res = "INTERRUPTED"
+		case !h.OK:
+			res = "FAILED     "
 		}
 		fmt.Printf("%s  %s  took %-6s upgraded %-3d removed %-3d tasks %-2d restarted %d\n",
 			h.Start.Local().Format("2006-01-02 15:04"), res, h.End.Sub(h.Start).Round(time.Second),
@@ -542,6 +612,64 @@ func (a *App) cmdHistory() error {
 		if h.Error != "" {
 			fmt.Printf("    %s\n", strings.ReplaceAll(h.Error, "\n", "\n    "))
 		}
+		if *verbose {
+			for _, c := range h.Changes {
+				fmt.Printf("    %s\n", c)
+			}
+			if h.ChangesTotal > len(h.Changes) {
+				fmt.Printf("    ... and %d more\n", h.ChangesTotal-len(h.Changes))
+			}
+		}
+	}
+	return nil
+}
+
+func (a *App) cmdPlan(args []string) error {
+	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "machine-readable output")
+	refresh := fs.Bool("refresh", false, "fetch fresh package lists first (needs root)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *refresh && os.Geteuid() != 0 {
+		return fmt.Errorf("-refresh needs root")
+	}
+	r, err := a.buildPlan(context.Background(), *refresh)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		b, _ := json.MarshalIndent(r, "", "  ")
+		fmt.Println(string(b))
+		return nil
+	}
+	r.Print(os.Stdout)
+	return nil
+}
+
+func (a *App) cmdWhy(args []string) error {
+	topic := ""
+	if len(args) > 0 {
+		topic = args[0]
+	}
+	ctx := context.Background()
+	show := func(title string, lines []string) {
+		fmt.Println(title)
+		for _, l := range lines {
+			fmt.Println("  - " + l)
+		}
+		fmt.Println()
+	}
+	switch topic {
+	case "":
+		show("Updates:", a.whyUpdates(ctx))
+		show("Restart:", a.whyRestart(ctx))
+	case "updates", "update":
+		show("Updates:", a.whyUpdates(ctx))
+	case "restart", "reboot":
+		show("Restart:", a.whyRestart(ctx))
+	default:
+		return fmt.Errorf("usage: autopkg why [updates|restart]")
 	}
 	return nil
 }

@@ -84,6 +84,20 @@ type stubBackend struct {
 	changeErr   error
 	upgradeFn   func(n int) error // overrides upgradeEr: called with the 1-based call count
 	upgrades    int
+	snapshots   []map[string][]string // returned by Installed, one per call; then the last one repeats
+	snapCalls   int
+}
+
+func (s *stubBackend) Installed(context.Context) (map[string][]string, error) {
+	i := s.snapCalls
+	s.snapCalls++
+	if len(s.snapshots) == 0 {
+		return map[string][]string{}, nil
+	}
+	if i >= len(s.snapshots) {
+		i = len(s.snapshots) - 1
+	}
+	return s.snapshots[i], nil
 }
 
 func (s *stubBackend) PlanChange(context.Context, string, []string) (Plan, error) {
@@ -699,7 +713,11 @@ func TestDryRunTouchesNothing(t *testing.T) {
 }
 
 func TestCycleHappyPath(t *testing.T) {
-	a, f, _ := stubApp(t)
+	a, f, sb := stubApp(t)
+	sb.snapshots = []map[string][]string{
+		{"a": {"1"}, "b": {"1"}, "c": {"1"}},
+		{"a": {"2"}, "b": {"2"}, "c": {"2"}},
+	}
 	a.cfg.Update.Autoremove = true
 	a.cfg.Update.CleanCache = true
 	kernelFiles(t, a, "6.8.0-49-generic", "6.8.0-49-generic")
@@ -717,7 +735,7 @@ func TestCycleHappyPath(t *testing.T) {
 		t.Errorf("order: %v", order)
 	}
 	st := state(t, a)
-	if st.LastError != "" || st.LastSuccess.IsZero() || len(st.History) != 1 || !st.History[0].OK || st.History[0].Upgrades != 3 || st.History[0].Tasks != 1 {
+	if st.LastError != "" || st.LastSuccess.IsZero() || len(st.History) != 1 || !st.History[0].OK || st.History[0].Upgrades != 3 || st.History[0].Tasks != 1 || len(st.History[0].Changes) != 3 {
 		t.Errorf("state %+v", st)
 	}
 }

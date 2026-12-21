@@ -1,4 +1,4 @@
-# autopkg 0.5.0
+# autopkg 0.6.0
 
 > [!CAUTION] 
 > This app was made by claude, i didnt read the code. It does work tho i guess. 
@@ -13,12 +13,13 @@ A Go wrapper around **apt** and **dnf** that keeps a server patched without anyo
 - Task queue (install / remove / purge) applied during each update; also drivable by hand
 - Restarts services that run outdated libraries (blacklist / include list), verifies they come back
 - Kernel: **live patch (from the distro repos, a vendor client, or your own command) → kexec → reboot**, with window, delay, loop guard; optional **periodic full reboot** (`kernel.full_reboot_every`) so kexec doesn't skip firmware forever
+- Visibility: `plan`, `why`, live patch status, an update report (name, old -> new) in history and notifications, Prometheus metrics, and crash recovery (an interrupted cycle is detected, reported with the step it died in, and resumed)
 - Fail-safes: disk-space and dpkg-state preflight (with self-cleaning), plan limits, hooks (snapshots), health checks, notifications, **quarantine of packages that refuse to install** so the rest still updates, flags for packages that won't update or are half-configured, recovery from corrupt state, wrong clocks, panics and temporary network failures (see docs/configuration.md, "When packages refuse to update")
 
 ## Install
 
 ```sh
-unzip autopkg-0.5.0.zip && cd autopkg
+unzip autopkg-0.6.0.zip && cd autopkg
 sudo ./install.sh --disable-competitors      # add --enable to start the service immediately
 sudo $EDITOR /etc/autopkg/config.toml        # a fully documented default config is installed
 autopkg check-config
@@ -50,7 +51,9 @@ Recommended packages: `needrestart` (Debian/Ubuntu), `dnf-plugins-core` (dnf4), 
 | `autopkg kernel` | run only the kernel step |
 | `autopkg install\|remove\|purge [--now] PKG…` | queue for the next cycle, or apply now |
 | `autopkg tasks [list\|cancel ID\|retry\|clear]` | the queue |
-| `autopkg status [-json]` / `autopkg history` | schedule, kernel, pending restart / outcome of recent cycles |
+| `autopkg status [-json]` / `autopkg history [-v]` | schedule, kernel, live patch state, pending restart, packages needing attention / outcome of recent cycles with the packages that changed |
+| `autopkg plan [-refresh]` / `autopkg why` | what the next cycle would do (read-only) / plain-words reasons why no update or restart happened |
+| `autopkg metrics` | Prometheus text (or set `[metrics] file` for the textfile collector) |
 | `autopkg pause [12h\|3d\|forever]` / `resume` | stop scheduled updates **and** automatic restarts (manual `update` still works) |
 | `autopkg doctor` | competing updaters, missing tools, shim coverage, space, Secure Boot, … |
 | `autopkg check-config` | strict validation; unknown keys are errors |
@@ -111,11 +114,11 @@ A live patch fixes the *running* kernel for the CVEs the vendor patched; it does
 
 ## Testing status
 
-`make test` (about 100 tests, also run under `-race`): config/TOML, scheduling, jitter, windows, kernel logic and every restart gate, plan parsing (apt, dnf4, dnf5 samples), live-patch chain, shim classification and modes, task policy and simulation guards, limits, hooks, health vetoes, service verification, notification dedup, locking, and the fault paths listed in `docs/configuration.md` ("When packages refuse to update"): quarantine and backoff, stuck and half-configured packages, repository warnings, space self-cleaning, corrupt state, wrong clocks, panics, temporary failures, restarts that never happen, broken pipes and hung grandchildren.
+`make test` (about 131 tests, also run under `-race`): config/TOML, scheduling, jitter, windows, kernel logic and every restart gate, plan parsing (apt, dnf4, dnf5 samples), live-patch chain, shim classification and modes, task policy and simulation guards, limits, hooks, health vetoes, service verification, notification dedup, locking, and the fault paths listed in `docs/configuration.md` ("When packages refuse to update"): quarantine and backoff, stuck and half-configured packages, repository warnings, space self-cleaning, corrupt state, wrong clocks, panics, temporary failures, restarts that never happen, broken pipes and hung grandchildren.
 
-Real runs on Ubuntu 24.04 (apt): queueing, `install --now`, the simulation of 50 pending upgrades, dry-run cycles, doctor, pause/resume, the shim in every mode, lock contention, install/uninstall. **The failure handling was developed against real apt behaviour**: a local repository with a package whose postinst fails showed that dpkg upgrades everything else around it, leaves it half-configured, and that the old preflight would have frozen all updates. autopkg now handles that case end to end (flag, quarantine, continue, recover when the package is fixed); the run is reproduced in the tests with verbatim apt/dpkg output.
+Real runs on Ubuntu 24.04 (apt): queueing, `install --now`, the simulation of 50 pending upgrades, dry-run cycles, doctor, pause/resume, the shim in every mode, lock contention, install/uninstall. **The failure handling was developed against real apt behaviour**: a local repository with a package whose postinst fails showed that dpkg upgrades everything else around it, leaves it half-configured, and that the old preflight would have frozen all updates. autopkg now handles that case end to end (flag, quarantine, continue, recover when the package is fixed); the run is reproduced in the tests with verbatim apt/dpkg output. The update report, `plan`, `why`, metrics and crash recovery were also run against real apt, including a real `kill -9` in the middle of a cycle.
 
-**Not exercised on a real machine:** the dnf backend (including its failed-package parsing, which is best effort), `kpatch`/`kcarectl`/`canonical-livepatch` runs, a real kexec/reboot, `needrestart` / `dnf needs-restarting` on live output, the example hooks. Try these in a VM first.
+**Not exercised on a real machine:** the dnf backend (including its package snapshot via `rpm -qa`), the Canonical Livepatch / KernelCare status parsers (written against their documented output; unreadable output is shown as "state unknown") (including its failed-package parsing, which is best effort), `kpatch`/`kcarectl`/`canonical-livepatch` runs, a real kexec/reboot, `needrestart` / `dnf needs-restarting` on live output, the example hooks. Try these in a VM first.
 
 ## Layout
 

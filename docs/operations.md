@@ -17,9 +17,12 @@ Exit codes: `0` success, `1` error, `2` usage.
 ## Day to day
 
 ```sh
-autopkg status            # last/next run, running vs newest kernel, pending restart, queue
+autopkg status            # last/next run, kernel, live patch state, pending restart, queue, packages needing attention
 autopkg status -json      # same, for monitoring
-autopkg history           # recent cycles with outcome and error
+autopkg plan              # what the NEXT cycle would do (read-only; -refresh fetches fresh package lists first)
+autopkg why               # plain words: why did / didn't an update or restart happen?
+autopkg history -v        # recent cycles with outcome, error and the packages that changed (name, old -> new)
+autopkg metrics           # Prometheus metrics (or set [metrics] file)
 autopkg doctor            # what weakens this setup
 autopkg install htop      # queue; runs at the next cycle (or: autopkg update)
 autopkg tasks             # the queue; FAILED entries show the last error
@@ -28,6 +31,21 @@ autopkg resume
 ```
 
 `autopkg -dry-run <command>` works for every command that does something and logs what it would run.
+
+## Reading `status`, `plan` and `why`
+
+- `status` shows **live patch** state straight from the tools (`kpatch list`, `canonical-livepatch status`, `kcarectl --info`: best effort, shown as "state unknown" if the output is not understood), when autopkg last applied live patches, and how long a newer kernel image has been waiting, including the date a real restart is forced (`kernel.livepatch.max_age`).
+- `plan` runs the same checks a cycle would (task policy and simulation, the upgrade simulation and limits, which services would restart and which are blacklisted, the kernel decision and whether a restart would have to wait) and changes nothing.
+- `why` lists only facts about this machine right now: daemon not running, paused, a cycle running (and its step), window/days gating with the time it opens, the last failure, quarantined or broken packages, and for restarts every gate that is closed (pause, window, logged-in users, loop guard, kernel not ready, live patches covering) or "nothing blocks it".
+- `history -v` is the **update report**: the packages that really changed during each cycle, from a before/after snapshot of what is installed, so it also covers tasks, partial progress around a failed package, and autoremove. The same list goes into the `success` notification (first 10) and the `report` notification (first 25).
+
+## Crash recovery
+
+While a cycle runs it records the step it is in (`preflight`, `refresh`, `tasks`, `plan`, `upgrade`, ...) in the state file. If autopkg is killed, crashes, or the machine loses power mid-cycle, the **next** cycle (or the daemon, within 30 seconds) finds that record and:
+
+1. reports it: the history entry is marked `INTERRUPTED` with the step, a `failure` notification is sent once, and `status` / `why` mention it;
+2. tells apart a crash from the restart autopkg itself asked for (a cycle that ends in a reboot is not a failure);
+3. starts a fresh cycle soon (within 15 minutes, as for temporary failures) instead of waiting out the full retry interval. Every step is safe to repeat, and the package database is checked and repaired first, which is what an interrupted dpkg/rpm run needs.
 
 ## Packages needing attention
 

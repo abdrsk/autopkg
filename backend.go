@@ -37,6 +37,8 @@ type Backend interface {
 	Purge(ctx context.Context, pkgs []string) error
 	Autoremove(ctx context.Context) error
 	CleanCache(ctx context.Context) error
+	// Installed returns name -> installed versions, for before/after reports.
+	Installed(ctx context.Context) (map[string][]string, error)
 	// FailedPackages names the packages that made a failed command fail.
 	FailedPackages(err error) []string
 	// RebootRequired reports whether the distro says a reboot is needed.
@@ -67,6 +69,8 @@ const (
 	aptGetBin      = "/usr/bin/apt-get"
 	aptMarkBin     = "/usr/bin/apt-mark"
 	dpkgBin        = "/usr/bin/dpkg"
+	dpkgQueryBin   = "/usr/bin/dpkg-query"
+	rpmBin         = "/usr/bin/rpm"
 	dnfBin         = "/usr/bin/dnf"
 	needrestartBin = "/usr/sbin/needrestart"
 	kpatchBin      = "/usr/sbin/kpatch"
@@ -170,6 +174,34 @@ func (a *aptBackend) Pending(ctx context.Context, hold []string) ([]string, erro
 		return nil, err
 	}
 	return sortedUnique(append(append([]string(nil), p.UpgradeNames...), p.KeptBack...)), nil
+}
+
+func (a *aptBackend) Installed(ctx context.Context) (map[string][]string, error) {
+	out, code, err := a.r.Capture(ctx, dpkgQueryBin, "-W", "-f", "${binary:Package}\t${Version}\t${db:Status-Abbrev}\n")
+	if err != nil {
+		return nil, err
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("dpkg-query exited %d", code)
+	}
+	return parseInstalled(out, true), nil
+}
+
+// parseInstalled reads "name<TAB>version[<TAB>status]" lines. With status,
+// only fully installed ("ii") packages are counted.
+func parseInstalled(out string, hasStatus bool) map[string][]string {
+	m := map[string][]string{}
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Split(strings.TrimRight(l, "\r"), "\t")
+		if len(f) < 2 || f[0] == "" {
+			continue
+		}
+		if hasStatus && (len(f) < 3 || !strings.HasPrefix(strings.TrimSpace(f[2]), "ii")) {
+			continue
+		}
+		m[f[0]] = append(m[f[0]], f[1])
+	}
+	return m
 }
 
 func (a *aptBackend) FailedPackages(err error) []string { return aptFailedPackages(outputTail(err)) }
@@ -517,6 +549,17 @@ var (
 	dnfConflictRe  = regexp.MustCompile(`from install of (\S+) conflicts`)
 	nevraRe        = regexp.MustCompile(`^(.+)-[^-]+-[^-]+\.[A-Za-z0-9_]+$`)
 )
+
+func (d *dnfBackend) Installed(ctx context.Context) (map[string][]string, error) {
+	out, code, err := d.r.Capture(ctx, rpmBin, "-qa", "--qf", "%{NAME}.%{ARCH}\t%{VERSION}-%{RELEASE}\n")
+	if err != nil {
+		return nil, err
+	}
+	if code != 0 {
+		return nil, fmt.Errorf("rpm -qa exited %d", code)
+	}
+	return parseInstalled(out, false), nil
+}
 
 func (d *dnfBackend) FailedPackages(err error) []string { return dnfFailedPackages(outputTail(err)) }
 

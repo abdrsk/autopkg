@@ -131,10 +131,17 @@ max_age = "0s"              # 0 = rely on live patches for good.  example: "30d"
 # --------------------------------------------------------------------------
 # Tell somebody. Identical repeated failures are reported once, not every retry.
 [notify]
-on = ["failure", "reboot", "attention"]  # events: failure | success | reboot | pending | attention
+on = ["failure", "reboot", "attention"]  # events: failure | success | reboot | pending | attention | report
                             #   attention = a package refuses to update / is quarantined / is half-configured, a repository is unreachable
+                            #   report    = after every cycle that changed packages: the list of what changed (name, old -> new)
 command = ""                # gets AUTOPKG_EVENT, AUTOPKG_MESSAGE, AUTOPKG_HOST.  example: "/usr/local/lib/autopkg/hooks/notify-mail.sh"
 webhook_url = ""            # POSTs {"event","host","message","time"} as JSON.    example: "https://chat.example.org/hooks/abc"
+
+# --------------------------------------------------------------------------
+# Prometheus metrics (text format, for node_exporter's textfile collector)
+[metrics]
+file = ""                   # absolute path; empty = off.   example: "/var/lib/node_exporter/textfile_collector/autopkg.prom"
+                            # `autopkg metrics` prints the same text on demand
 
 # --------------------------------------------------------------------------
 # The /usr/local/bin/{apt,apt-get,dnf,yum} shim

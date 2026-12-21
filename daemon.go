@@ -92,7 +92,7 @@ func daemon(cfgPath string, initial *Config) error {
 	app.noteBoot()
 	slog.Info("daemon started", "backend", app.be.Name(), "interval", app.cfg.Update.Interval, "config", cfgPath)
 
-	var lastCycleStart, lastClockWarn time.Time
+	var lastCycleStart, lastClockWarn, lastMetrics time.Time
 	check := func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -115,6 +115,21 @@ func daemon(cfgPath string, initial *Config) error {
 		if sanitizeState(st, now) {
 			slog.Warn("repaired timestamps that were recorded with a wrong clock")
 			app.record(func(s *State) { sanitizeState(s, now) })
+		}
+		defer func() {
+			if now.Sub(lastMetrics) >= time.Minute || lastCycleStart.Equal(now) {
+				lastMetrics = now
+				app.writeMetrics()
+			}
+		}()
+		if st.Cycle != nil { // a cycle died without cleaning up: report it as soon as nobody else holds the lock
+			if lock, lerr := acquire(app.paths.RunLock, 0); lerr == nil {
+				app.recoverInterrupted()
+				lock.release()
+				if st2, e := app.paths.loadState(); e == nil {
+					st = st2
+				}
+			}
 		}
 		if st.paused(now) {
 			slog.Debug("paused", "until", st.PausedUntil)

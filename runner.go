@@ -45,7 +45,7 @@ func (e *CmdError) Error() string {
 }
 func (e *CmdError) Unwrap() error { return e.Err }
 
-var interestingRe = regexp.MustCompile(`^(E:|Err:|W: Failed|dpkg: error|Error|error:|Errors were encountered|Failed|Problem|Package .* is not available| installed .*returned error)`)
+var interestingRe = regexp.MustCompile(`^(E:|Err:|W: Failed|dpkg: error|Error|error:|Errors were encountered|Errors occurred|Failed|Problem|Package .* is not available| installed .*returned error|:: .*(breaks dependency|unable to satisfy)|\S+: \S.* exists in filesystem)`)
 
 // summarizeOutput keeps the few lines of command output that explain a
 // failure. They are stable between runs, so identical failures compare equal.

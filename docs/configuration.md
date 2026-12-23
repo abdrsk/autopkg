@@ -20,7 +20,7 @@ Not supported by the built-in TOML reader: inline tables, arrays of tables, floa
 
 | key | type | default | |
 |---|---|---|---|
-| `general.backend` | string | `"auto"` | `auto`, `apt` or `dnf`. `auto` uses dnf if `/usr/bin/dnf` exists, otherwise apt. |
+| `general.backend` | string | `"auto"` | `auto`, `apt`, `dnf` or `pacman`. `auto` uses dnf if `/usr/bin/dnf` exists, otherwise apt, otherwise pacman. See "Arch Linux (pacman)" below. |
 | `general.log_level` | string | `"info"` | `debug`, `info`, `warn`, `error`. `debug` also shows quiet repeat messages (e.g. each retry while a restart is deferred). |
 
 ## [update]: when and what
@@ -51,7 +51,7 @@ Not supported by the built-in TOML reader: inline tables, arrays of tables, floa
 | `tasks.allow` | list | `[]` | If non-empty, tasks may only **install** names matching these globs. |
 | `tasks.deny` | list | `[]` | Tasks may never **install** names matching these globs. |
 
-Default `tasks.protected`: `sudo`, `openssh-server`, `openssh-clients`, `openssh`, `systemd`, `systemd-*`, `dpkg`, `apt`, `apt-get`, `dnf`, `yum`, `rpm`, `libc6`, `glibc`, `bash`, `coreutils`, `util-linux`, `login`, `kernel`, `kernel-core*`, `kernel-modules*`, `linux-image-*`, `linux-base`, `grub*`, `shim*`.
+Default `tasks.protected`: `sudo`, `openssh-server`, `openssh-clients`, `openssh`, `systemd`, `systemd-*`, `dpkg`, `apt`, `apt-get`, `dnf`, `yum`, `rpm`, `libc6`, `glibc`, `bash`, `coreutils`, `util-linux`, `login`, `kernel`, `kernel-core*`, `kernel-modules*`, `linux-image-*`, `linux-base`, `grub*`, `shim*`, and for Arch `pacman`, `pacman-*`, `linux`, `linux-lts`, `linux-zen`, `linux-hardened`, `linux-firmware`, `base`, `filesystem`, `archlinux-keyring`.
 
 Policy is checked when a task is queued **and again when it runs**, so tightening the config also catches tasks queued earlier (they are parked as FAILED at once). Matching is on the name you typed; it cannot see what a package depends on.
 
@@ -227,3 +227,27 @@ autopkg expects things to go wrong and keeps one bad package from stopping the r
 | A restart was requested but the machine **did not restart** | Detected through `boot_id`; reported as a failure |
 | `apt-get`/`dnf` output piped to something that exits (`autopkg update \| head`) | The package manager never sees a broken pipe: output is drained and kept, so dpkg is not killed half way |
 | Ctrl-C at the terminal | The package manager runs in its own process group; autopkg stops *waiting* but lets the current operation finish |
+
+---
+
+## Arch Linux (pacman)
+
+`general.backend = "pacman"` (or `auto` on a system with only pacman). Official repositories only: **the AUR is not supported**. pacman differs from apt and dnf in ways that autopkg handles for you:
+
+| topic | behaviour on Arch |
+|---|---|
+| **No partial upgrades** | Arch does not support installing a package on freshly synced databases without upgrading everything. Therefore **queued tasks run after the full upgrade**, and `autopkg install --now` / `shim.mode = "now"` do **upgrade everything, then install** (the usual `safety.max_*` limits apply to that upgrade; a warning is logged). Removals do not need an upgrade |
+| Holds, quarantine | `update.hold` and quarantined packages become `pacman --ignore a,b`. A file conflict aborts pacman's whole transaction, so isolating the guilty package and running again is exactly what is needed |
+| Failed packages | recognised from pacman's messages: `<pkg>: <file> exists in filesystem`, `unable to satisfy dependency ... required by <pkg>`, `installing <pkg> breaks dependency`, `failed retrieving file '<pkg>-<ver>.pkg.tar...'` |
+| Removals | pacman never removes conflicting packages with `--noconfirm` (it fails instead), so an upgrade cannot silently remove anything; `safety.max_removals` guards `autopkg remove` and queued removals, which are simulated with `pacman -Rp` first |
+| Keyring | if `archlinux-keyring` is upgradable it is upgraded first, alone (Arch's own advice) |
+| Kernels | the version is not in `/boot`; autopkg reads `/usr/lib/modules/<version>/vmlinuz` and the initramfs `/boot/initramfs-<pkgbase>.img` (pkgbase from `/usr/lib/modules/<version>/pkgbase`), so `linux`, `linux-lts`, `linux-zen` are told apart by flavor. kexec and reboot work as elsewhere |
+| Reboot required | pacman deletes the running kernel's `/usr/lib/modules/<running>` when the kernel package is upgraded; a missing directory for the running kernel means a restart is due |
+| Live patching | none on Arch: the `repo` source is skipped (use `command` if you have your own) |
+| Stale lock | a killed pacman leaves `/var/lib/pacman/db.lck`. The preflight removes it when **no pacman process is running** (`safety.auto_repair`); with a pacman running, the cycle waits (reported as a temporary failure) |
+| `.pacnew` files | configuration files an upgrade could not merge are listed as a to-do in `autopkg status` / `doctor`, reported once as an `attention` event, and counted in `autopkg_notices` |
+| `security_only` | not supported (Arch has no security-only upgrades); ignored with a warning |
+| Cache | `update.clean_cache` uses `paccache -r -k2` (package `pacman-contrib`); `pacman -Sc` is deliberately not used because with `--noconfirm` it also drops unused sync databases |
+| Services | `needrestart` (package of the same name in `extra`) is used if installed |
+| Shim | `/usr/local/bin/pacman` is linked too. Queries (`-Q...`), `-Ss -Si -Sl -Sg -Sp`, `-F` pass through. Modes `queue`/`now` handle `-S pkg...` (plain names) and `-R pkg...` / `-Rn pkg...`; `-Sy`, `-Su`, `-Syu`, `-Rs`, `-U` and unknown options are refused with a hint |
+| Package lists | a cycle syncs with `pacman -Sy` and upgrades in the same cycle. If a cycle is aborted in between (for instance by a safety limit) the databases stay newer than the system, so run `autopkg update` (or `pacman -Syu`), never a bare `pacman -S foo`, until it has completed |

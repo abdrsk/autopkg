@@ -71,6 +71,7 @@ type State struct {
 	Broken        []Flagged      `json:"broken,omitempty"`          // half-configured packages
 	Quarantine    []Quarantined  `json:"quarantine,omitempty"`      // packages that refused to install, held back for a while
 	RepoWarnings  []string       `json:"repo_warnings,omitempty"`   // metadata sources that could not be fetched
+	Notices       []string       `json:"notices,omitempty"`         // other things for a human (e.g. .pacnew files to merge)
 	LivepatchVia  string         `json:"livepatch_via,omitempty"`   // which source last applied live patches
 	LivepatchAt   time.Time      `json:"livepatch_at"`
 	Cycle         *CycleJournal  `json:"cycle,omitempty"` // the cycle in progress (crash recovery)

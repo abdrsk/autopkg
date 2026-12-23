@@ -1,4 +1,4 @@
-# autopkg 0.6.0
+# autopkg 0.7.0
 
 > [!CAUTION] 
 > This app was made by claude, i didnt read the code. It does work tho i guess. 
@@ -6,10 +6,10 @@
 > [!NOTE] 
 > No money or goods were given to big tech while devoloping this project (i used the free version of claude)
 
-A Go wrapper around **apt** and **dnf** that keeps a server patched without anyone touching the package manager. Single static binary, standard library only.
+A Go wrapper around **apt**, **dnf** and **pacman** (Arch, official repositories; no AUR) that keeps a server patched without anyone touching the package manager. Single static binary, standard library only.
 
 - Scheduled updates on the system clock (interval, anchor time, window, weekdays, jitter), pausable
-- Blocks manual `apt` / `apt-get` / `dnf` / `yum` with a PATH shim; read-only calls pass through. Or, with `shim.mode = "now"`, lets `sudo apt install foo` work **through autopkg**: it waits for any running update, runs the safety checks, refreshes the lists, installs, and tidies up, so it can never collide with background work
+- Blocks manual `apt` / `apt-get` / `dnf` / `yum` / `pacman` with a PATH shim; read-only calls pass through. Or, with `shim.mode = "now"`, lets `sudo apt install foo` work **through autopkg**: it waits for any running update, runs the safety checks, refreshes the lists, installs, and tidies up, so it can never collide with background work
 - Task queue (install / remove / purge) applied during each update; also drivable by hand
 - Restarts services that run outdated libraries (blacklist / include list), verifies they come back
 - Kernel: **live patch (from the distro repos, a vendor client, or your own command) → kexec → reboot**, with window, delay, loop guard; optional **periodic full reboot** (`kernel.full_reboot_every`) so kexec doesn't skip firmware forever
@@ -19,7 +19,7 @@ A Go wrapper around **apt** and **dnf** that keeps a server patched without anyo
 ## Install
 
 ```sh
-unzip autopkg-0.6.0.zip && cd autopkg
+unzip autopkg-0.7.0.zip && cd autopkg
 sudo ./install.sh --disable-competitors      # add --enable to start the service immediately
 sudo $EDITOR /etc/autopkg/config.toml        # a fully documented default config is installed
 autopkg check-config
@@ -34,13 +34,13 @@ sudo systemctl enable --now autopkg
 |---|---|
 | `/etc/autopkg/config.toml` | the documented **default config**: every option with its default and an `# example:` value. Also `autopkg default-config` |
 | [`docs/configuration.md`](docs/configuration.md) | reference for every option |
-| [`docs/examples.md`](docs/examples.md) + `examples/*.toml` | ten ready-made setups (web server, RHEL + kpatch, Ubuntu + Livepatch, database, fleet, custom live patch command, lockdown, first-day trial) and recipes |
+| [`docs/examples.md`](docs/examples.md) + `examples/*.toml` | twelve ready-made setups (web server, RHEL + kpatch, Ubuntu + Livepatch, database, fleet, custom live patch command, lockdown, first-day trial) and recipes |
 | [`docs/operations.md`](docs/operations.md) | day-to-day use, "why did / didn't it ...", recovery, upgrading, removing |
 
 The test suite checks that the default file equals the built-in defaults, that every example loads, that every option is documented, and that every TOML snippet in the docs is valid.
 
 Prebuilt binaries for linux/amd64 and linux/arm64 are in `dist/`; or `make dist` (Go 1.21+).
-Recommended packages: `needrestart` (Debian/Ubuntu), `dnf-plugins-core` (dnf4), `kexec-tools` (kexec strategy).
+Recommended packages: `needrestart` (Debian/Ubuntu and Arch), `dnf-plugins-core` (dnf4), `pacman-contrib` (Arch: paccache, pacdiff), `kexec-tools` (kexec strategy). Arch specifics (no partial upgrades, kernels under `/usr/lib/modules`, stale `db.lck`, `.pacnew` files) are in `docs/configuration.md`, "Arch Linux (pacman)".
 
 ## Commands
 
@@ -114,11 +114,12 @@ A live patch fixes the *running* kernel for the CVEs the vendor patched; it does
 
 ## Testing status
 
-`make test` (about 131 tests, also run under `-race`): config/TOML, scheduling, jitter, windows, kernel logic and every restart gate, plan parsing (apt, dnf4, dnf5 samples), live-patch chain, shim classification and modes, task policy and simulation guards, limits, hooks, health vetoes, service verification, notification dedup, locking, and the fault paths listed in `docs/configuration.md` ("When packages refuse to update"): quarantine and backoff, stuck and half-configured packages, repository warnings, space self-cleaning, corrupt state, wrong clocks, panics, temporary failures, restarts that never happen, broken pipes and hung grandchildren.
+`make test` (about 149 tests, also run under `-race`): config/TOML, scheduling, jitter, windows, kernel logic and every restart gate, plan parsing (apt, dnf4, dnf5 samples), live-patch chain, shim classification and modes, task policy and simulation guards, limits, hooks, health vetoes, service verification, notification dedup, locking, and the fault paths listed in `docs/configuration.md` ("When packages refuse to update"): quarantine and backoff, stuck and half-configured packages, repository warnings, space self-cleaning, corrupt state, wrong clocks, panics, temporary failures, restarts that never happen, broken pipes and hung grandchildren.
 
+Real runs on Ubuntu 24.04 (apt) and, with a local repository built with makepkg, **real pacman 6.0.2** (upgrade, conflicting package isolated with `--ignore`, stale `db.lck`, `.pacnew` notice, queued install after the upgrade, upgrade-then-install, removal simulation, quarantine recovery). The pacman output samples in the tests are verbatim.
 Real runs on Ubuntu 24.04 (apt): queueing, `install --now`, the simulation of 50 pending upgrades, dry-run cycles, doctor, pause/resume, the shim in every mode, lock contention, install/uninstall. **The failure handling was developed against real apt behaviour**: a local repository with a package whose postinst fails showed that dpkg upgrades everything else around it, leaves it half-configured, and that the old preflight would have frozen all updates. autopkg now handles that case end to end (flag, quarantine, continue, recover when the package is fixed); the run is reproduced in the tests with verbatim apt/dpkg output. The update report, `plan`, `why`, metrics and crash recovery were also run against real apt, including a real `kill -9` in the middle of a cycle.
 
-**Not exercised on a real machine:** the dnf backend (including its package snapshot via `rpm -qa`), the Canonical Livepatch / KernelCare status parsers (written against their documented output; unreadable output is shown as "state unknown") (including its failed-package parsing, which is best effort), `kpatch`/`kcarectl`/`canonical-livepatch` runs, a real kexec/reboot, `needrestart` / `dnf needs-restarting` on live output, the example hooks. Try these in a VM first.
+**Not exercised on a real machine:** pacman on an actual Arch system (kernel detection under `/usr/lib/modules`, `needrestart`, kexec), the dnf backend (including its package snapshot via `rpm -qa`), the Canonical Livepatch / KernelCare status parsers (written against their documented output; unreadable output is shown as "state unknown") (including its failed-package parsing, which is best effort), `kpatch`/`kcarectl`/`canonical-livepatch` runs, a real kexec/reboot, `needrestart` / `dnf needs-restarting` on live output, the example hooks. Try these in a VM first.
 
 ## Layout
 

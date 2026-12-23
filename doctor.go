@@ -27,7 +27,7 @@ func (a *App) doctor(ctx context.Context) int {
 	}
 
 	// the shim
-	for _, t := range []string{"apt", "apt-get", "dnf", "yum"} {
+	for _, t := range []string{"apt", "apt-get", "dnf", "yum", "pacman"} {
 		if !exists("/usr/bin/" + t) {
 			continue
 		}
@@ -52,7 +52,7 @@ func (a *App) doctor(ctx context.Context) int {
 
 	// tools
 	if a.be.Name() == "apt" {
-		if exists(needrestartBin) {
+		if needrestartPath() != "" {
 			add("ok", "needrestart present (service restarts work)")
 		} else {
 			add("warn", "needrestart missing: autopkg cannot detect services running outdated libraries (apt install needrestart)")
@@ -61,6 +61,14 @@ func (a *App) doctor(ctx context.Context) int {
 		add("warn", "`dnf needs-restarting` is unavailable (install dnf-plugins-core): reboot and service detection will not work")
 	} else {
 		add("ok", "dnf needs-restarting works")
+	}
+	if a.be.Name() == "pacman" {
+		if firstExisting(paccachePaths) == "" {
+			add("warn", "pacman-contrib is not installed: no package cache cleaning (paccache) and no pacdiff for merging .pacnew files")
+		}
+		if firstExisting([]string{"/usr/bin/rkhunter"}) == "" && !fileExists(modulesDir) {
+			add("warn", "%s not found: autopkg cannot tell which kernels are installed", modulesDir)
+		}
 	}
 	hasKexec := exists("/usr/sbin/kexec") || exists("/sbin/kexec") || exists("/usr/bin/kexec")
 	for _, s := range a.cfg.Kernel.Strategy {
@@ -119,6 +127,9 @@ func (a *App) doctor(ctx context.Context) int {
 		}
 		for _, w := range st.RepoWarnings {
 			add("warn", "repository problem: %s", w)
+		}
+		for _, n := range st.Notices {
+			add("warn", "%s", n)
 		}
 		failed := 0
 		for _, t := range st.Tasks {

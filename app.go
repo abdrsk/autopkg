@@ -221,10 +221,21 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 	}
 
 	var errs []error
-	a.step(stepTasks)
-	n, terrs := a.runTasks(ctx)
-	rep.tasks = n
-	errs = append(errs, terrs...)
+	// Arch does not support partial upgrades: there, queued installs wait until
+	// the system has been fully upgraded.
+	tasksAfter := false
+	if uf, ok := a.be.(UpgradeFirst); ok && uf.UpgradeBeforeTasks() {
+		tasksAfter = true
+	}
+	doTasks := func() {
+		a.step(stepTasks)
+		n, terrs := a.runTasks(ctx)
+		rep.tasks = n
+		errs = append(errs, terrs...)
+	}
+	if !tasksAfter {
+		doTasks()
+	}
 
 	a.step(stepPlan)
 	plan, err := a.be.Plan(ctx, a.effectiveHold())
@@ -233,13 +244,8 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 	}
 	rep.upgrades, rep.removals = plan.Upgrades, plan.Removals
 	slog.Info("upgrade plan", "upgrades", plan.Upgrades, "new", plan.Installs, "removals", plan.Removals)
-	if !o.Force {
-		if m := a.cfg.Safety.MaxRemovals; m > 0 && plan.Removals > m {
-			return errors.Join(append(errs, fmt.Errorf("refusing to upgrade: it would remove %d packages (safety.max_removals=%d); review with the package manager or run `autopkg update -force`", plan.Removals, m))...)
-		}
-		if m := a.cfg.Safety.MaxUpgrades; m > 0 && plan.Upgrades > m {
-			return errors.Join(append(errs, fmt.Errorf("refusing to upgrade: it would upgrade %d packages (safety.max_upgrades=%d); run `autopkg update -force` to proceed", plan.Upgrades, m))...)
-		}
+	if lerr := a.checkLimits(plan, o.Force); lerr != nil {
+		return errors.Join(append(errs, lerr)...)
 	}
 
 	a.step(stepUpgrade)
@@ -254,6 +260,9 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 	}
 	a.afterUpgrade(ctx)
 	a.recheckBroken(ctx)
+	if tasksAfter {
+		doTasks()
+	}
 	a.step(stepCleanup)
 	if a.cfg.Update.Autoremove {
 		if err := a.be.Autoremove(ctx); err != nil {
@@ -299,6 +308,20 @@ func (a *App) cycle(ctx context.Context, o RunOpts, rep *cycleReport, start time
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)
+}
+
+// checkLimits applies safety.max_removals / max_upgrades to an upgrade plan.
+func (a *App) checkLimits(plan Plan, force bool) error {
+	if force || !plan.Known {
+		return nil
+	}
+	if m := a.cfg.Safety.MaxRemovals; m > 0 && plan.Removals > m {
+		return fmt.Errorf("refusing to upgrade: it would remove %d packages (safety.max_removals=%d); review with the package manager or run `autopkg update -force`", plan.Removals, m)
+	}
+	if m := a.cfg.Safety.MaxUpgrades; m > 0 && plan.Upgrades > m {
+		return fmt.Errorf("refusing to upgrade: it would upgrade %d packages (safety.max_upgrades=%d); run `autopkg update -force` to proceed", plan.Upgrades, m)
+	}
+	return nil
 }
 
 func (a *App) syncHolds(ctx context.Context, h Holder) error {
@@ -462,6 +485,20 @@ func (a *App) changeNow(ctx context.Context, action string, pkgs []string, o now
 	cancel()
 	if err != nil {
 		return fmt.Errorf("refreshing package metadata: %w", err)
+	}
+	if uf, ok := a.be.(UpgradeFirst); ok && uf.UpgradeBeforeTasks() && action == "install" {
+		// No partial upgrades on Arch: "install foo" means "upgrade everything, then install foo".
+		slog.Warn("this distribution does not support partial upgrades: upgrading the whole system before installing", "packages", pkgs)
+		plan, perr := a.be.Plan(ctx, a.effectiveHold())
+		if perr != nil {
+			return fmt.Errorf("planning the full upgrade that an install requires here: %w", perr)
+		}
+		if lerr := a.checkLimits(plan, false); lerr != nil {
+			return lerr
+		}
+		if uerr := a.upgradeStep(ctx, ctx, &cycleReport{}); uerr != nil {
+			return fmt.Errorf("the full upgrade that an install requires here failed: %w", uerr)
+		}
 	}
 	if err := a.guardChange(ctx, action, pkgs); err != nil {
 		return fmt.Errorf("refusing to %s %s: %w", action, strings.Join(pkgs, " "), err)

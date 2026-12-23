@@ -2,6 +2,9 @@
 
 `[x]` done, `[~]` in progress, `[ ]` not started. Items are roughly in priority order within each group.
 
+## Done in 0.7
+- [x] **pacman (Arch Linux)**, official repositories
+
 ## Done in 0.6
 - [x] **Live patch status**: `autopkg status` shows what is patched (kpatch modules, Canonical Livepatch, KernelCare) and how long a newer kernel image has been waiting
 - [x] **`autopkg plan`**: what the next cycle would do (tasks, upgrades, limits, restarts, kernel action), read-only
@@ -36,7 +39,8 @@
 ## Larger or speculative
 - [ ] Fleet coordination: one machine in a group restarts at a time, load balancer drain, Kubernetes cordon hooks
 - [ ] Canary rollouts
-- [ ] More package managers: zypper (SUSE kernel-livepatch), apk, pacman; snap and flatpak refresh control
+- [ ] More package managers: zypper (SUSE kernel-livepatch), apk; snap and flatpak refresh control
+- [ ] AUR support for Arch (needs a helper such as paru/yay, built as an unprivileged user; deliberately left out of the first pacman version)
 - [ ] Firmware and microcode updates (fwupd) with the same gates as kernel restarts
 - [ ] TUI or small web status page
 - [ ] Signed releases, SBOM, reproducible builds

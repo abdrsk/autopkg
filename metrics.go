@@ -116,10 +116,11 @@ func (a *App) metricsText() string {
 	for _, f := range st.Broken {
 		emit("broken", f.Name)
 	}
+	m.add("autopkg_notices", "Things for a human to do (e.g. .pacnew files to merge).", "gauge", nil, float64(len(st.Notices)))
 	m.add("autopkg_repo_warnings", "Package sources that could not be fetched at the last refresh.", "gauge", nil, float64(len(st.RepoWarnings)))
 
 	running := kernelRelease()
-	newest := newestKernel(a.paths.Boot, running)
+	newest := a.newestKernel(running)
 	need := decideKernel(a.cfg, running, newest, st.RebootPending, st, now)
 	m.add("autopkg_restart_pending", "1 if a restart is waiting to happen.", "gauge", nil, b2f(st.RebootPending))
 	m.add("autopkg_kernel_stale", "1 if a newer kernel than the running one is installed.", "gauge", nil, b2f(need.Stale))

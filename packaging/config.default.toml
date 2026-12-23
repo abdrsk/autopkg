@@ -17,7 +17,7 @@
 
 # --------------------------------------------------------------------------
 [general]
-backend = "auto"            # auto | apt | dnf   (auto: dnf if present, else apt)
+backend = "auto"            # auto | apt | dnf | pacman   (auto: dnf if present, else apt, else pacman)
 log_level = "info"          # debug | info | warn | error
 
 # --------------------------------------------------------------------------
@@ -47,6 +47,7 @@ protected = [
   "sudo", "openssh-server", "openssh-clients", "openssh", "systemd", "systemd-*", "dpkg", "apt", "apt-get",
   "dnf", "yum", "rpm", "libc6", "glibc", "bash", "coreutils", "util-linux", "login",
   "kernel", "kernel-core*", "kernel-modules*", "linux-image-*", "linux-base", "grub*", "shim*",
+  "pacman", "pacman-*", "linux", "linux-lts", "linux-zen", "linux-hardened", "linux-firmware", "base", "filesystem", "archlinux-keyring",
 ]
 allow = []                  # if non-empty, ONLY these globs may be installed by tasks.  example: ["htop", "nginx*"]
 deny = []                   # these globs may never be installed by tasks.               example: ["telnet*", "rsh-*"]

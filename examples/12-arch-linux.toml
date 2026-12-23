@@ -1,0 +1,25 @@
+# Arch Linux (official repositories; no AUR). Install `needrestart` and
+# `pacman-contrib` (paccache, pacdiff) for service restarts and cache cleaning.
+#
+# On Arch an install through autopkg is always "upgrade everything, then
+# install" (Arch does not support partial upgrades). Rolling release means
+# frequent kernel updates: kexec keeps restarts short, a real reboot monthly.
+
+[general]
+backend = "pacman"
+
+[update]
+interval = "24h"
+run_at = "04:00"
+clean_cache = true          # paccache -r -k2
+
+[safety]
+max_upgrades = 400          # a rolling system can have hundreds; a thousand means something is off
+
+[kernel]
+strategy = ["kexec", "reboot"]    # no live patches on Arch
+full_reboot_every = "30d"
+reboot_window = "03:00-06:00"
+
+[notify]
+on = ["failure", "attention", "reboot"]   # attention: quarantined packages, .pacnew files to merge

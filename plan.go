@@ -168,7 +168,7 @@ func (a *App) buildPlan(ctx context.Context, refresh bool) (*PlanReport, error) 
 	}
 
 	running := kernelRelease()
-	newest := newestKernel(a.paths.Boot, running)
+	newest := a.newestKernel(running)
 	needReboot, _ := a.be.RebootRequired(ctx)
 	need := decideKernel(a.cfg, running, newest, needReboot, st, now)
 	r.Kernel = KernelPlan{Running: running, Newest: newest, Action: need.Action, Reason: need.Reason, Strategy: need.Strategy}

@@ -82,6 +82,9 @@ func (a *App) whyUpdates(ctx context.Context) []string {
 	for _, w := range st.RepoWarnings {
 		add("repository problem, so some updates may be missing: %s", w)
 	}
+	for _, n := range st.Notices {
+		add("%s", n)
+	}
 	for _, t := range st.Tasks {
 		if t.Failed {
 			add("task #%d (%s %s) is parked as FAILED: %s", t.ID, t.Action, strings.Join(t.Packages, " "), truncate(t.LastError, 160))
@@ -99,7 +102,7 @@ func (a *App) whyRestart(ctx context.Context) []string {
 		return []string{"the state file cannot be read: " + err.Error()}
 	}
 	running := kernelRelease()
-	newest := newestKernel(a.paths.Boot, running)
+	newest := a.newestKernel(running)
 	needReboot, _ := a.be.RebootRequired(ctx)
 	need := decideKernel(a.cfg, running, newest, needReboot, st, now)
 

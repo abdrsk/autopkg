@@ -35,7 +35,7 @@ func whoAmI() string {
 
 var shimTools = map[string]string{
 	"apt": "/usr/bin/apt", "apt-get": "/usr/bin/apt-get",
-	"dnf": "/usr/bin/dnf", "yum": "/usr/bin/yum",
+	"dnf": "/usr/bin/dnf", "yum": "/usr/bin/yum", "pacman": "/usr/bin/pacman",
 }
 
 func isShimName(n string) bool { _, ok := shimTools[n]; return ok }
@@ -149,6 +149,9 @@ var shimActions = map[string]string{"install": "install", "remove": "remove", "p
 
 // shimDecide is the whole policy of the shim, kept free of side effects.
 func shimDecide(tool string, args []string, cfg *Config) shimDecision {
+	if tool == "pacman" {
+		return pacmanDecide(args, cfg)
+	}
 	call := parseShimArgs(args)
 	if cfg.Shim.AllowReadonly && call.readonly(tool) {
 		return shimDecision{kind: shimPass}
@@ -205,8 +208,11 @@ func shimMain(tool string, args []string, cfg *Config) int {
 }
 
 func backendFor(tool string) string {
-	if strings.HasPrefix(tool, "apt") {
+	switch {
+	case strings.HasPrefix(tool, "apt"):
 		return "apt"
+	case tool == "pacman":
+		return "pacman"
 	}
 	return "dnf"
 }
@@ -255,6 +261,9 @@ func shimRunNow(tool string, d shimDecision, cfg *Config) int {
 func shimBlocked(real string, args []string, d shimDecision, cfg *Config) int {
 	call := parseShimArgs(args)
 	name := filepath.Base(real)
+	if name == "pacman" {
+		call.sub = strings.Join(args, " ") // pacman has no subcommands, only operation flags
+	}
 	audit(fmt.Sprintf("blocked: %s %s (%s)", name, strings.Join(args, " "), whoAmI()))
 	if cfg.Shim.Message != "" {
 		fmt.Fprintln(os.Stderr, cfg.Shim.Message)
@@ -271,4 +280,122 @@ func shimBlocked(real string, args []string, d shimDecision, cfg *Config) int {
   see what is queued / scheduled:           autopkg tasks   |   autopkg status
 `)
 	return 1
+}
+
+// ---- pacman -----------------------------------------------------------------
+
+type pacCall struct {
+	op      rune
+	flags   map[rune]bool
+	targets []string
+	opts    []string // anything we do not understand or support
+	yes     bool
+}
+
+var pacOps = map[string]rune{"sync": 'S', "remove": 'R', "query": 'Q', "upgrade": 'U', "database": 'D',
+	"files": 'F', "deptest": 'T', "version": 'V', "help": 'h'}
+var pacLongFlags = map[string]rune{"search": 's', "info": 'i', "list": 'l', "groups": 'g', "print": 'p', "refresh": 'y',
+	"sysupgrade": 'u', "clean": 'c', "downloadonly": 'w', "recursive": 's', "nosave": 'n', "quiet": 'q'}
+
+// options that take a value (a separate word unless written --opt=value)
+var pacValueLongs = map[string]bool{"config": true, "root": true, "dbpath": true, "cachedir": true, "arch": true, "ignore": true,
+	"ignoregroup": true, "overwrite": true, "logfile": true, "gpgdir": true, "hookdir": true, "print-format": true,
+	"assume-installed": true, "sysroot": true, "color": true, "disable-download-timeout": false}
+
+func parsePacmanArgs(args []string) pacCall {
+	c := pacCall{flags: map[rune]bool{}}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--":
+			c.targets = append(c.targets, args[i+1:]...)
+			return c
+		case strings.HasPrefix(a, "--"):
+			name, _, hasVal := strings.Cut(a[2:], "=")
+			switch {
+			case pacOps[name] != 0:
+				c.op = pacOps[name]
+			case name == "noconfirm":
+				c.yes = true
+			case name == "needed" || name == "noprogressbar":
+			case pacLongFlags[name] != 0:
+				c.flags[pacLongFlags[name]] = true
+			default:
+				c.opts = append(c.opts, a)
+				if pacValueLongs[name] && !hasVal && i+1 < len(args) {
+					i++
+				}
+			}
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			for _, r := range a[1:] {
+				switch {
+				case strings.ContainsRune("SRQUDFTV", r):
+					c.op = r
+				case r == 'h':
+					c.op = 'h'
+				case r == 'b' || r == 'r': // take a value
+					c.opts = append(c.opts, "-"+string(r))
+					if i+1 < len(args) {
+						i++
+					}
+				default:
+					c.flags[r] = true
+				}
+			}
+		default:
+			c.targets = append(c.targets, a)
+		}
+	}
+	return c
+}
+
+func pacmanDecide(args []string, cfg *Config) shimDecision {
+	c := parsePacmanArgs(args)
+	f := c.flags
+	readonly := false
+	switch c.op {
+	case 0, 'Q', 'T', 'V', 'h':
+		readonly = true
+	case 'F':
+		readonly = !f['y']
+	case 'S':
+		readonly = (f['s'] || f['i'] || f['l'] || f['g'] || f['p']) && !f['y'] && !f['u'] && !f['w'] && !f['c']
+	}
+	if cfg.Shim.AllowReadonly && readonly {
+		return shimDecision{kind: shimPass}
+	}
+	if (cfg.Shim.Mode != "queue" && cfg.Shim.Mode != "now") || (c.op != 'S' && c.op != 'R') {
+		return shimDecision{kind: shimBlock}
+	}
+	action := "install"
+	switch c.op {
+	case 'S':
+		if f['y'] || f['u'] || f['c'] || f['w'] {
+			return shimDecision{kind: shimBlock, why: "database syncs and system upgrades (-Sy, -Su, -Syu) are done by autopkg (`autopkg update`); Arch does not support partial upgrades, so installing a package via autopkg always includes a full upgrade"}
+		}
+	case 'R':
+		if f['s'] {
+			return shimDecision{kind: shimBlock, why: "removing dependencies (-Rs, -Rns) is not handled automatically; use `autopkg raw pacman ...`"}
+		}
+		action = "remove"
+		if f['n'] {
+			action = "purge"
+		}
+	}
+	for r := range f {
+		if r != 'q' && !(c.op == 'R' && r == 'n') {
+			return shimDecision{kind: shimBlock, why: fmt.Sprintf("option -%c is not supported in automatic mode and would be ignored; use `autopkg raw pacman ...` if you really need it", r)}
+		}
+	}
+	if len(c.opts) > 0 {
+		return shimDecision{kind: shimBlock, why: fmt.Sprintf("option(s) %s are not supported in automatic mode and would be ignored; use `autopkg raw pacman ...` if you really need them", strings.Join(c.opts, " "))}
+	}
+	if err := validPackages(c.targets); err != nil {
+		return shimDecision{kind: shimBlock, why: fmt.Sprintf("only plain package names are handled automatically (%v); use `autopkg raw pacman ...`", err)}
+	}
+	kind := shimQueue
+	if cfg.Shim.Mode == "now" {
+		kind = shimNow
+	}
+	return shimDecision{kind: kind, action: action, pkgs: c.targets, yes: c.yes}
 }

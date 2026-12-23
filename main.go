@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const version = "0.6.0"
+const version = "0.7.0"
 
 const usage = `autopkg - scheduled, locked, auto-updating wrapper around apt and dnf
 
@@ -378,6 +378,7 @@ type statusInfo struct {
 	Broken        []Flagged      `json:"broken,omitempty"`
 	Quarantine    []Quarantined  `json:"quarantine,omitempty"`
 	RepoWarnings  []string       `json:"repo_warnings,omitempty"`
+	Notices       []string       `json:"notices,omitempty"`
 	TasksPending  int            `json:"tasks_pending"`
 	TasksFailed   int            `json:"tasks_failed"`
 }
@@ -393,9 +394,9 @@ func (a *App) status() (*statusInfo, error) {
 		Backend: a.be.Name(), Interval: a.cfg.Update.Interval.String(),
 		LastRun: st.LastRun, LastSuccess: st.LastSuccess, LastError: st.LastError,
 		NextRun: nextRun(a.cfg, st, now, now), Paused: st.paused(now), PausedUntil: st.PausedUntil,
-		RunningKernel: running, NewestKernel: newestKernel(a.paths.Boot, running),
+		RunningKernel: running, NewestKernel: a.newestKernel(running),
 		RebootPending: st.RebootPending, RebootReason: st.RebootReason, LastFullBoot: st.LastFullBoot,
-		FailStreak: st.FailStreak, Stuck: st.Stuck, Broken: st.Broken, Quarantine: st.Quarantine, RepoWarnings: st.RepoWarnings,
+		FailStreak: st.FailStreak, Stuck: st.Stuck, Broken: st.Broken, Quarantine: st.Quarantine, RepoWarnings: st.RepoWarnings, Notices: st.Notices,
 	}
 	if e := a.cfg.Kernel.FullRebootEvery; e > 0 && !st.LastFullBoot.IsZero() {
 		i.FullRebootDue = st.LastFullBoot.Add(e)
@@ -513,7 +514,7 @@ func printLivepatch(v *LivepatchView, ts func(time.Time) string) {
 
 // printAttention lists everything a human should look at.
 func printAttention(i *statusInfo) {
-	if len(i.Broken)+len(i.Quarantine)+len(i.Stuck)+len(i.RepoWarnings) == 0 && i.FailStreak == 0 {
+	if len(i.Broken)+len(i.Quarantine)+len(i.Stuck)+len(i.RepoWarnings)+len(i.Notices) == 0 && i.FailStreak == 0 {
 		return
 	}
 	fmt.Println("\nneeds attention:")
@@ -532,6 +533,9 @@ func printAttention(i *statusInfo) {
 	}
 	for _, w := range i.RepoWarnings {
 		fmt.Printf("  REPOSITORY       %s\n", w)
+	}
+	for _, n := range i.Notices {
+		fmt.Printf("  TO DO            %s\n", n)
 	}
 }
 

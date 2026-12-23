@@ -45,7 +45,7 @@ install -d -m 0755 /usr/local/lib/autopkg/hooks
 install -m 0755 "$here"/packaging/hooks/*.sh /usr/local/lib/autopkg/hooks/
 
 # The shim: /usr/local/bin/{apt,apt-get,dnf,yum} -> autopkg. Never overwrite a real file.
-for t in apt apt-get dnf yum; do
+for t in apt apt-get dnf yum pacman; do
   [ -e "/usr/bin/$t" ] || continue
   if [ -e "/usr/local/bin/$t" ] && [ ! -L "/usr/local/bin/$t" ]; then
     echo "skipping /usr/local/bin/$t: exists and is not a symlink" >&2; continue

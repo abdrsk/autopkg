@@ -90,7 +90,7 @@ You are notified once per problem (event `attention`). It disappears from the li
 
 **`apt install` says "waiting for another autopkg operation".** (`shim.mode = "now"`) A cycle or another install holds the lock; yours runs right after, up to `shim.lock_wait`. Check with `journalctl -u autopkg -f`.
 
-**I need to run apt/dnf directly.** `autopkg raw apt-get <args>` / `autopkg raw dnf <args>`: same tool, under the lock, logged. If `shim.allow_raw = false`, use the absolute path (`/usr/bin/apt-get`) knowing it is unlocked and unlogged.
+**I need to run apt/dnf/pacman directly.** `autopkg raw apt-get <args>` / `autopkg raw dnf <args>`: same tool, under the lock, logged. If `shim.allow_raw = false`, use the absolute path (`/usr/bin/apt-get`) knowing it is unlocked and unlogged.
 
 **Rolling back an update.** autopkg does not roll back by itself. Use the snapshot your `pre_update` hook made, or `dnf history undo <id>` / reinstall the previous package versions. This is why `[hooks] pre_update` with a snapshot is recommended.
 

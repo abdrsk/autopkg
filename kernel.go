@@ -139,6 +139,29 @@ func newestKernel(bootDir, running string) string {
 	return best
 }
 
+// KernelLocator is implemented by backends whose distribution does not keep
+// versioned kernels in /boot (Arch: the version is only in /usr/lib/modules).
+type KernelLocator interface {
+	// NewestKernel is the newest installed kernel of the running flavor.
+	NewestKernel(running string) string
+	// KernelFiles are the kernel image and initramfs to load for ver.
+	KernelFiles(bootDir, ver string) (image, initrd string)
+}
+
+func (a *App) newestKernel(running string) string {
+	if kl, ok := a.be.(KernelLocator); ok {
+		return kl.NewestKernel(running)
+	}
+	return newestKernel(a.paths.Boot, running)
+}
+
+func (a *App) kernelFiles(ver string) (image, initrd string) {
+	if kl, ok := a.be.(KernelLocator); ok {
+		return kl.KernelFiles(a.paths.Boot, ver)
+	}
+	return filepath.Join(a.paths.Boot, "vmlinuz-"+ver), findInitrd(a.paths.Boot, ver)
+}
+
 func findInitrd(bootDir, ver string) string {
 	for _, n := range []string{"initrd.img-" + ver, "initramfs-" + ver + ".img"} {
 		p := filepath.Join(bootDir, n)
@@ -187,11 +210,10 @@ func (a *App) restartGate(ctx context.Context, blockReason string) (bool, string
 // (e.g. an interrupted package configuration left no initramfs).
 func (a *App) kernelReady(ctx context.Context, ver string) error {
 	if ver != "" {
-		img := filepath.Join(a.paths.Boot, "vmlinuz-"+ver)
+		img, initrd := a.kernelFiles(ver)
 		if fi, err := os.Stat(img); err != nil || fi.Size() == 0 {
 			return fmt.Errorf("kernel image %s is missing or empty", img)
 		}
-		initrd := findInitrd(a.paths.Boot, ver)
 		if initrd == "" {
 			return fmt.Errorf("no initramfs for kernel %s in %s", ver, a.paths.Boot)
 		}
@@ -339,7 +361,7 @@ func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 	a.record(func(s *State) { sanitizeState(s, time.Now()) })
 	a.checkRestartHappened()
 	running := kernelRelease()
-	newest := newestKernel(a.paths.Boot, running)
+	newest := a.newestKernel(running)
 	needReboot, err := a.be.RebootRequired(ctx)
 	if err != nil {
 		slog.Warn("could not query reboot-required", "err", err)
@@ -442,8 +464,7 @@ func (a *App) handleKernel(ctx context.Context, blockReason string) error {
 }
 
 func (a *App) tryKexec(ctx context.Context, ver, reason string) error {
-	img := filepath.Join(a.paths.Boot, "vmlinuz-"+ver)
-	initrd := findInitrd(a.paths.Boot, ver)
+	img, initrd := a.kernelFiles(ver)
 	if initrd == "" {
 		return fmt.Errorf("no initramfs found for %s", ver)
 	}

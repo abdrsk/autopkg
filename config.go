@@ -17,7 +17,7 @@ type Config struct {
 	DryRun bool
 
 	General struct {
-		Backend  string // auto | apt | dnf
+		Backend  string // auto | apt | dnf | pacman
 		LogLevel string // debug | info | warn | error
 	}
 	Update struct {
@@ -119,6 +119,7 @@ func defaultConfig() *Config {
 		"sudo", "openssh-server", "openssh-clients", "openssh", "systemd", "systemd-*", "dpkg", "apt", "apt-get",
 		"dnf", "yum", "rpm", "libc6", "glibc", "bash", "coreutils", "util-linux", "login",
 		"kernel", "kernel-core*", "kernel-modules*", "linux-image-*", "linux-base", "grub*", "shim*",
+		"pacman", "pacman-*", "linux", "linux-lts", "linux-zen", "linux-hardened", "linux-firmware", "base", "filesystem", "archlinux-keyring",
 	}
 	c.Safety.MinFreeVarMB = 500
 	c.Safety.MinFreeBootMB = 100
@@ -436,9 +437,9 @@ func (c *Config) validate() []string {
 	add := func(f string, a ...any) { e = append(e, fmt.Sprintf(f, a...)) }
 
 	switch c.General.Backend {
-	case "auto", "apt", "dnf":
+	case "auto", "apt", "dnf", "pacman":
 	default:
-		add(`general.backend must be "auto", "apt" or "dnf"`)
+		add(`general.backend must be "auto", "apt", "dnf" or "pacman"`)
 	}
 	if _, ok := logLevels[c.General.LogLevel]; !ok {
 		add(`general.log_level must be debug, info, warn or error`)

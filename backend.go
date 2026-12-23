@@ -59,6 +59,17 @@ type Preflighter interface {
 	Preflight(ctx context.Context, repair bool) (broken []string, err error)
 }
 
+// UpgradeFirst is implemented by backends that do not support partial
+// upgrades (Arch): installing before the full upgrade is not allowed, so
+// queued tasks run after it and an immediate install is upgrade-then-install.
+type UpgradeFirst interface{ UpgradeBeforeTasks() bool }
+
+// Noticer reports things a human should look at that are not packages
+// (configuration files waiting to be merged).
+type Noticer interface {
+	Notices(ctx context.Context) []string
+}
+
 // RepoLivepatcher installs live patches for the running kernel from the
 // distribution's package repositories.
 type RepoLivepatcher interface {
@@ -73,6 +84,7 @@ const (
 	rpmBin         = "/usr/bin/rpm"
 	dnfBin         = "/usr/bin/dnf"
 	needrestartBin = "/usr/sbin/needrestart"
+	pacmanBin      = "/usr/bin/pacman"
 	kpatchBin      = "/usr/sbin/kpatch"
 	systemctlBin   = "/usr/bin/systemctl"
 )
@@ -84,14 +96,18 @@ func detectBackend(name string, r Runner, cfg *Config) (Backend, error) {
 		return &aptBackend{r, cfg}, nil
 	case "dnf":
 		return &dnfBackend{r, cfg}, nil
+	case "pacman":
+		return &pacmanBackend{r, cfg}, nil
 	}
 	switch {
 	case exists(dnfBin):
 		return &dnfBackend{r, cfg}, nil
 	case exists(aptGetBin):
 		return &aptBackend{r, cfg}, nil
+	case exists(pacmanBin):
+		return &pacmanBackend{r, cfg}, nil
 	}
-	return nil, fmt.Errorf("neither %s nor %s found", dnfBin, aptGetBin)
+	return nil, fmt.Errorf("none of %s, %s or %s found", dnfBin, aptGetBin, pacmanBin)
 }
 
 // ---------------------------------------------------------------- apt
@@ -394,11 +410,12 @@ func (a *aptBackend) RebootRequired(context.Context) (bool, error) {
 }
 
 func (a *aptBackend) ServicesToRestart(ctx context.Context) ([]string, error) {
-	if _, err := os.Stat(needrestartBin); err != nil {
+	nr := needrestartPath()
+	if nr == "" {
 		slog.Warn("needrestart is not installed; cannot detect services needing restart (apt install needrestart)")
 		return nil, nil
 	}
-	out, code, err := a.r.Capture(ctx, needrestartBin, "-b", "-r", "l")
+	out, code, err := a.r.Capture(ctx, nr, "-b", "-r", "l")
 	if err != nil {
 		return nil, err
 	}
@@ -407,6 +424,11 @@ func (a *aptBackend) ServicesToRestart(ctx context.Context) ([]string, error) {
 	}
 	return parseNeedrestart(out), nil
 }
+
+// needrestartPath: /usr/sbin on Debian/Ubuntu, /usr/bin on Arch.
+var needrestartPaths = []string{"/usr/sbin/needrestart", "/usr/bin/needrestart"}
+
+func needrestartPath() string { return firstExisting(needrestartPaths) }
 
 func parseNeedrestart(out string) []string {
 	var svcs []string

@@ -33,7 +33,7 @@ var transientMarkers = []string{
 	"connection refused", "could not connect", "cannot download", "curl error", "failed to download metadata",
 	"no route to host", "network is unreachable", "temporary failure", "timed out", "context deadline exceeded",
 	"cannot prepare internal mirrorlist", "status code: 5", "service unavailable", "hash sum mismatch",
-	"another autopkg operation is running",
+	"another autopkg operation is running", "unable to lock database", "could not lock database",
 }
 
 // isTransient recognises failures that usually go away on their own (network
@@ -327,6 +327,25 @@ func (a *App) afterUpgrade(ctx context.Context) {
 	}
 	a.reconcileQuarantine(pending)
 	a.trackStuck(pending)
+	a.trackNotices(ctx)
+}
+
+// trackNotices records backend-specific things a human must do (merging
+// *.pacnew files after a pacman upgrade) and reports a change once.
+func (a *App) trackNotices(ctx context.Context) {
+	n, ok := a.be.(Noticer)
+	if !ok {
+		return
+	}
+	notices := n.Notices(ctx)
+	changed := false
+	a.record(func(s *State) {
+		changed = strings.Join(s.Notices, "\n") != strings.Join(notices, "\n") && len(notices) > 0
+		s.Notices = notices
+	})
+	if changed {
+		a.notify("attention", strings.Join(notices, "; "))
+	}
 }
 
 // recheckBroken refreshes the half-configured list after the upgrade, so a
